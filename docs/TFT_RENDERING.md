@@ -52,13 +52,13 @@ This phase has no turn-by-turn, active progress, live turns, off-route detection
 
 ## Phase 6: guidance on an active route
 
-**Start guidance for calculated route** activates the GPS tracker or DEMO simulation over route geometry. The HUD shows icon, distance to maneuver, remaining distance, and approximate ETA. NO GPS, OFF ROUTE, and RECALCULATING hide stale estimates. Arrival requires distinct position observations. The service retains continuous transport and stop controls.
+**Start guidance for calculated route** activates the GPS tracker or DEMO simulation over route geometry. The HUD has no touch controls and keeps the map clear: a green card at the top left shows only the maneuver icon and the distance to it (no street name); a panel at the bottom left shows time remaining, remaining distance and arrival time; a small bubble above it shows current speed. The rider is drawn as a motorcycle seen from above. In DEMO, a `DEMO` tag stays at the top right. NO GPS, OFF ROUTE, and RECALCULATING hide stale estimates. Arrival requires distinct position observations. The service retains continuous transport and stop controls.
 
 Native composition is checked using `guidance.png` on a test base. This does not certify MapLibre GPU or physical navigation. See [testing](TESTING.md) and [thresholds and limitations](ROUTING.md).
 
 ## TFT camera and zoom
 
-`TftCameraPolicy` places the rider at 78% of the frame height with a 45° pitch, so most of the 480 × 240 image shows the road ahead. Zoom depends on speed and on the next turn: 15.5 below 30 km/h or within 200 m of a turn, 15 up to 70 km/h, and 14.5 above. Earlier versions used zoom 15–17.5 with the rider at 60% and no pitch, which showed only a few hundred metres ahead.
+`TftCameraPolicy` places the rider at 78% of the frame height with a 58° pitch, so most of the 480 × 240 image shows the road far ahead. During guidance the rider sits at 62% of the width, clear of the left-hand maneuver card and trip panel; otherwise it is centred. Zoom depends on speed and on the next turn: 15 below 30 km/h or within 200 m of a turn, 14.5 up to 70 km/h, and 14 above. Earlier versions used a 45° pitch and zoom 14.5–15.5, and before that zoom 15–17.5 with no pitch.
 
 The rider can shift the automatic zoom in 0.5 steps between −2 and +2 from **☰ → Ajustes → Zoom del mapa en la pantalla de la moto**, or with the motorcycle's zoom controls when the TFT sends NaviLite zoom requests (see [NAVILITE.md](NAVILITE.md)). The offset is saved and the next frame is redrawn immediately. Pitch and handlebar zoom still need validation on the motorcycle.
 
