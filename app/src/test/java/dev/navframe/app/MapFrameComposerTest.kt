@@ -46,9 +46,11 @@ class MapFrameComposerTest {
             val decoded = decode(MapFrameComposer().compose(map, PointF(240f, 145f), state, NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
             try {
                 assertEquals(480, decoded.width); assertEquals(240, decoded.height)
-                assertTrue("Map should begin immediately below the compact maneuver band", Color.red(decoded.getPixel(10, 56)) > 35)
-                assertTrue("Map should remain visible almost to the compact footer", Color.red(decoded.getPixel(10, 205)) > 35)
-                assertTrue("Footer should start below the enlarged map viewport", Color.red(decoded.getPixel(250, 225)) < 25)
+                assertTrue("Map should be visible beside the maneuver card", Color.red(decoded.getPixel(300, 20)) > 35)
+                assertTrue("Map should be visible below the maneuver card", Color.red(decoded.getPixel(10, 80)) > 35)
+                assertTrue("Map should remain visible right of the trip panel", Color.red(decoded.getPixel(300, 205)) > 35)
+                assertTrue("Trip panel occupies the bottom left", Color.red(decoded.getPixel(150, 225)) < 25)
+                assertTrue("Credits strip spans the bottom edge", Color.red(decoded.getPixel(470, 236)) < 25)
             } finally { decoded.recycle() }
         } finally { map.recycle() }
     }
@@ -101,9 +103,9 @@ class MapFrameComposerTest {
             val rerouting = decode(composer.compose(map, PointF(240f, 150f), state.copy(navigationStatus = NavigationStatus.REROUTING), NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
             fun iconPixels(bitmap: Bitmap): Int {
                 var count = 0
-                for (y in 31..85) for (x in 15..66) {
+                for (y in 12..58) for (x in 12..56) {
                     val color = bitmap.getPixel(x, y)
-                    if (Color.green(color) > 150 && Color.blue(color) > 130 && Color.red(color) < 130) count++
+                    if (Color.red(color) > 200 && Color.green(color) > 200 && Color.blue(color) > 200) count++
                 }
                 return count
             }

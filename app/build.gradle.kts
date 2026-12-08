@@ -15,8 +15,8 @@ android {
         applicationId = "dev.navframe.app"
         minSdk = 26
         targetSdk = 35
-        versionName = "0.14.8"
-        versionCode = 25
+        versionName = "0.14.9"
+        versionCode = 26
     }
     if (hasReleaseSigning) {
         signingConfigs.create("production") {
