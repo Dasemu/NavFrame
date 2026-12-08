@@ -1,6 +1,8 @@
 name: PR branch and version policy
 on:
-  pull_request_target:
+  # GitHub blocks pull_request_target on public repositories by default, so the job runs
+  # on pull_request and still executes only the base branch's policy script.
+  pull_request:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
     branches: [main, development]
 permissions:
