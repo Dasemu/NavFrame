@@ -23,6 +23,11 @@ open class MainActivity : Activity() {
     private var searchJob: Job? = null
     private var positionWait: Job? = null
     private var importJob: Job? = null
+    private var updateChecks: Job? = null
+    private var updateTask: Job? = null
+    private var updateDialog: AlertDialog? = null
+    private val updatePreferences by lazy { AppUpdatePreferences(applicationContext) }
+    private val updateChecker = AppUpdateChecker()
     private var lastImportedRoute: ImportedRoute? = null
     private var pendingImportUri: Uri? = null
     private var searchGeneration = 0L
@@ -37,6 +42,7 @@ open class MainActivity : Activity() {
     private var phoneMap: PhoneMapView? = null
     private var uiStarted = false
     private var uiResumed = false
+    private val ui by lazy { Ui(this) }
     private val regionalManager by lazy { RegionalPackManager(applicationContext) }
     private val DEFAULT_REGIONAL_CATALOG = "https://github.com/Dasemu/NavFrame/releases/download/offline-catalog/regional-catalog.json"
     private val regionalDownloads by lazy { RegionalDownloadManager(regionalManager) }
@@ -72,6 +78,12 @@ open class MainActivity : Activity() {
     private val visibleProfiles = listOf(RouteProfile.FASTEST, RouteProfile.AVOID_MOTORWAYS, RouteProfile.AVOID_UNPAVED)
     private var destination: GeoPoint? = null
     private var destinationName = ""
+    /** Intermediate stops of the route being planned; in memory only, like the destination. */
+    private var stops = RouteStops()
+    /** Destination kept aside while the rider searches for a stop (typing clears the destination). */
+    private var stopSearchReturn: Pair<GeoPoint, String>? = null
+    private var stopsBox: LinearLayout? = null
+    private var pickDialog: AlertDialog? = null
     private enum class Action { POSITION, CALCULATE, ROUTE, PREVIEW, CONNECT, CHANGE_CONNECT, IMPORT_ROUTE }
     private var pendingAction: Action? = null
     private val permissionsPreferences by lazy { getSharedPreferences("permissions", MODE_PRIVATE) }
@@ -106,7 +118,7 @@ open class MainActivity : Activity() {
             setOnClickListener { withPermissions(Action.CONNECT) }; contentDescription = "Estado Yamaha. Tocar para conectar"
         }
         toolbar.addView(connectionInfo, LinearLayout.LayoutParams(0, dp(48), 1f))
-        toolbar.addView(button("☰") { AlertDialog.Builder(this).setTitle("NavFrame").setItems(arrayOf("Ajustes", "Mapas offline", "Lugares cercanos", "Cargar ruta GPX", "Información y licencias")) { _, item -> when(item) { 0 -> showSettings(); 1 -> showOfflineMaps(); 2 -> showPlaces(); 3 -> chooseRouteFile(); 4 -> showInfo() } }.show() }.apply { contentDescription = "Abrir menú" }, LinearLayout.LayoutParams(dp(56), dp(48)))
+        toolbar.addView(button("☰") { showMenu() }.apply { contentDescription = "Abrir menú" }, LinearLayout.LayoutParams(dp(56), dp(48)))
         top.addView(toolbar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         val searchRow = row().apply { background = rounded(0xF217212D.toInt(), 18); elevation = dp(6).toFloat(); setPadding(dp(8), 0, dp(4), 0) }
         searchQuery = edit("Buscar calles y lugares").apply {
@@ -150,8 +162,8 @@ open class MainActivity : Activity() {
         guidance = label("", 20f); progress = label("", 14f); routeInfo = label("", 14f)
         permissionInfo = label("", 12f)
         origin = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Desde mi ubicación", "Simulación (sin GPS)")) }
-        profileButton = button(profileLabel()) { chooseProfile() }
-        stopButton = button("Detener ruta") { positionWait?.cancel(); service?.stopRoute(); routeDialog?.dismiss(); hint.text = ""; stopButton.visibility = View.GONE }.apply { visibility = View.GONE; setTextColor(Color.WHITE); background = rounded(0xEEA83939.toInt(), 18) }
+        profileButton = ui.secondaryButton(profileLabel()) { chooseProfile() }
+        stopButton = button("Detener ruta") { positionWait?.cancel(); clearStops(); service?.stopRoute(); routeDialog?.dismiss(); hint.text = ""; stopButton.visibility = View.GONE }.apply { visibility = View.GONE; setTextColor(Color.WHITE); background = rounded(0xEEA83939.toInt(), 18) }
         root.addView(stopButton, FrameLayout.LayoutParams(-1, dp(56), android.view.Gravity.BOTTOM).apply { setMargins(dp(16), 0, dp(16), dp(28)) })
         root.addView(button("◎") { withPermissions(Action.POSITION) }.apply { contentDescription = "Centrar en mi posición y seguir el mapa"; background = rounded(0xFF50D5B6.toInt(), 28); setTextColor(0xFF0D191C.toInt()); elevation = dp(8).toFloat() }, FrameLayout.LayoutParams(dp(56), dp(56), android.view.Gravity.BOTTOM or android.view.Gravity.END).apply { setMargins(0, 0, dp(16), dp(104)) })
         positionNotice = label("", 13f).apply {
@@ -173,23 +185,121 @@ open class MainActivity : Activity() {
         }
         setContentView(root)
     }
+    private fun showMenu() {
+        val box = ui.body()
+        lateinit var dialog: AlertDialog
+        fun item(title: String, subtitle: String? = null, action: () -> Unit) {
+            if (box.childCount > 0) box.addView(ui.divider())
+            box.addView(ui.settingRow(title, subtitle, value = null) { dialog.dismiss(); action() })
+        }
+        item("Lugares cercanos", "Gasolina, talleres, comida…") { showPlaces() }
+        item("Mapas offline") { showOfflineMaps() }
+        item("Cargar ruta GPX") { chooseRouteFile() }
+        item("Ajustes") { showSettings() }
+        item("Buscar actualizaciones") { checkForUpdate(manual = true) }
+        item("Información y licencias") { showInfo() }
+        dialog = ui.dialog("NavFrame", box)
+        dialog.show()
+    }
     /** Allows UI behavior tests to run real Views without invoking the device-only JNI renderer. */
     protected open fun createPhoneMap(savedState: Bundle?): PhoneMapView? = PhoneMapView(this, savedState,
         onAttribution = { if (::credits.isInitialized) credits.text = compactAttribution(it) },
         onPlaceSelected = { chooseDestination(it.position, it.name, "© OpenStreetMap contributors") },
         onError = { hint.text = "Mapa no disponible · revisa Internet o el paquete offline" },
-        onViewportChanged = { viewportPlaces.refresh(it) })
+        onViewportChanged = { viewportPlaces.refresh(it) },
+        onLongPress = { showMapPointSheet(it) }).also { it.setStops(stops.positions) }
     protected open fun hasReliablePosition(): Boolean = service?.hasFreshGpsFix() == true
     protected open fun recenterPhoneMap() { phoneMap?.recenter() }
 
     override fun onStart() { super.onStart(); uiStarted = true; phoneMap?.onStart(); bound = bindService(Intent(this, TftService::class.java), connection, Context.BIND_AUTO_CREATE) }
-    override fun onResume() { super.onResume(); uiResumed = true; phoneMap?.onResume(); refreshPermissions(); tryAutoConnect() }
-    override fun onPause() { uiResumed = false; phoneMap?.onPause(); super.onPause() }
+    override fun onResume() { super.onResume(); uiResumed = true; phoneMap?.onResume(); refreshPermissions(); tryAutoConnect(); startUpdateChecks() }
+    override fun onPause() { uiResumed = false; updateChecks?.cancel(); updateChecks = null; phoneMap?.onPause(); super.onPause() }
     override fun onStop() { uiStarted = false; hidePositionNotice(); placesDialog?.dismiss(); placesJob?.cancel(); placesGeneration++; viewportPlaces.cancel(); service?.setPhoneVisible(false); cancelSearch(); positionWait?.cancel(); observers?.cancel(); if (bound) unbindService(connection); bound = false; service = null; phoneMap?.onStop(); super.onStop() }
-    override fun onDestroy() { hidePositionNotice(); routeDialog?.dismiss(); viewportPlaces.cancel(); scope.cancel(); phoneMap?.onDestroy(); phoneMap = null; super.onDestroy() }
+    override fun onDestroy() { hidePositionNotice(); routeDialog?.dismiss(); pickDialog?.dismiss(); updateDialog?.dismiss(); viewportPlaces.cancel(); scope.cancel(); phoneMap?.onDestroy(); phoneMap = null; super.onDestroy() }
     override fun onLowMemory() { super.onLowMemory(); phoneMap?.onLowMemory() }
     override fun onSaveInstanceState(outState: Bundle) { val map = Bundle(); phoneMap?.onSaveInstanceState(map); outState.putBundle("phone_map", map); pendingAction?.let { outState.putString("pending_action", it.name) }; super.onSaveInstanceState(outState) }
     private var radarBanner: TextView? = null
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == AppUpdateInstaller.ACTION_STATUS) handleInstallStatus(intent)
+    }
+    /** Checks GitHub Releases while the phone UI is visible, at most every few hours, outside active guidance. */
+    private fun startUpdateChecks() {
+        if (BuildConfig.DEBUG || updateChecks?.isActive == true) return
+        updateChecks = scope.launch {
+            while (isActive) {
+                if (updatePreferences.checkDue()) checkForUpdate(manual = false)
+                delay(15 * 60 * 1000L)
+            }
+        }
+    }
+    private fun guidanceActive(): Boolean = service?.navigationState?.value?.navigationStatus in setOf(NavigationStatus.NAVIGATING, NavigationStatus.OFF_ROUTE, NavigationStatus.REROUTING, NavigationStatus.GPS_LOST)
+    private fun checkForUpdate(manual: Boolean) {
+        if (manual && BuildConfig.DEBUG) { showUpdateMessage("Actualizaciones", "Esta es una compilación de depuración: su firma no admite instalar encima la release. Descarga la release desde GitHub."); return }
+        if (updateTask?.isActive == true || updateDialog?.isShowing == true) { if (manual) hint.text = "Ya hay una actualización en curso"; return }
+        if (!manual && guidanceActive()) return
+        if (manual) hint.text = "Buscando actualizaciones…"
+        updateTask = scope.launch {
+            val release = try { updateChecker.latest().also { updatePreferences.markChecked() } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { if (manual) { hint.text = ""; showUpdateMessage("Actualizaciones", error.message ?: "No se pudo consultar GitHub") }; return@launch }
+            if (manual) hint.text = ""
+            val installed = BuildConfig.VERSION_CODE.toLong()
+            when {
+                release == null || release.versionCode <= installed -> if (manual) showUpdateMessage("Actualizaciones", "Tienes la última versión: NavFrame ${BuildConfig.VERSION_NAME}.")
+                manual || (updatePreferences.shouldOffer(release, installed) && !guidanceActive() && uiResumed) -> offerUpdate(release)
+            }
+        }
+    }
+    private fun offerUpdate(release: AppRelease) {
+        updateDialog = AlertDialog.Builder(this).setTitle("Nueva versión disponible")
+            .setMessage("NavFrame ${release.versionName} está publicada (tienes ${BuildConfig.VERSION_NAME}). Se descarga desde GitHub, se comprueba y Android te pide confirmar la instalación. Mapas y ajustes se conservan.")
+            .setPositiveButton("Actualizar") { _, _ -> downloadUpdate(release) }
+            .setNegativeButton("Más tarde") { _, _ -> updatePreferences.postpone(release) }
+            .setNeutralButton("Novedades") { _, _ -> openUrl(release.pageUrl) }
+            .create().also { it.show() }
+    }
+    private fun downloadUpdate(release: AppRelease) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            updateDialog = AlertDialog.Builder(this).setTitle("Permitir actualizaciones")
+                .setMessage("Android necesita que permitas a NavFrame instalar aplicaciones. Actívalo y vuelve a pulsar Actualizar.")
+                .setPositiveButton("Abrir ajustes") { _, _ ->
+                    try { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
+                    catch (_: ActivityNotFoundException) { openAppSettings() }
+                }
+                .setNegativeButton("Cancelar", null).create().also { it.show() }
+            return
+        }
+        val progress = AlertDialog.Builder(this).setTitle("Descargando NavFrame ${release.versionName}").setMessage("0 %").setCancelable(false)
+            .setNegativeButton("Cancelar") { _, _ -> updateTask?.cancel() }.create().also { it.show() }
+        updateDialog = progress
+        updateTask = scope.launch {
+            try {
+                val target = java.io.File(java.io.File(cacheDir, "updates").apply { listFiles()?.filter { it.name != release.apkName }?.forEach { it.delete() } }, release.apkName)
+                val apk = updateChecker.download(release, target) { percent -> runOnUiThread { progress.setMessage("$percent %") } }
+                progress.dismiss()
+                withContext(Dispatchers.IO) { AppUpdateInstaller.install(applicationContext, apk) }
+            } catch (cancelled: CancellationException) { progress.dismiss(); throw cancelled }
+            catch (error: Exception) { progress.dismiss(); showUpdateMessage("No se pudo actualizar", error.message ?: "Error al descargar la actualización") }
+        }
+    }
+    private fun handleInstallStatus(intent: Intent) {
+        when (val status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, android.content.pm.PackageInstaller.STATUS_FAILURE)) {
+            android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION") val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+                startActivity(confirm)
+            }
+            android.content.pm.PackageInstaller.STATUS_SUCCESS -> Unit
+            android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED -> hint.text = "Actualización cancelada"
+            android.content.pm.PackageInstaller.STATUS_FAILURE_CONFLICT, android.content.pm.PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
+                showUpdateMessage("No se pudo actualizar", "La versión instalada tiene otra firma (por ejemplo, una compilación de depuración). Desinstálala e instala la release desde GitHub.")
+            else -> showUpdateMessage("No se pudo actualizar", intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "El instalador devolvió el estado $status")
+        }
+    }
+    private fun showUpdateMessage(title: String, message: String) {
+        if (isFinishing || isDestroyed) return
+        updateDialog = AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("Cerrar", null).create().also { it.show() }
+    }
     private fun observeService() {
         observers?.cancel()
         val current = service ?: return
@@ -204,6 +314,7 @@ open class MainActivity : Activity() {
             launch { current.navigationState.collect { state ->
                 phoneMap?.update(state)
                 stopButton.visibility = if (current.hasActiveGuidance()) View.VISIBLE else View.GONE
+                if (state.navigationStatus == NavigationStatus.ARRIVED && !stops.isEmpty) clearStops()
                 if (startRequested && current.hasActiveGuidance()) { routeDialog?.dismiss(); startRequested = false }
 
                 val demo = current.navigationMode.value == NavigationMode.MAP_DEMO || current.navigationMode.value == NavigationMode.DEMO
@@ -226,7 +337,7 @@ open class MainActivity : Activity() {
         }
     }
     private fun withPermissions(action: Action) {
-        if (service == null) { hint.text = "Espera la conexión con el servicio"; return }
+        if (service == null) { hint.text = "NavFrame se está iniciando · inténtalo de nuevo"; return }
         val needsLocation = action == Action.IMPORT_ROUTE || action == Action.POSITION || (action == Action.CALCULATE && origin.selectedItemPosition == 0) || (action == Action.ROUTE && service?.routeUsesGps() == true)
         val required = mutableListOf<String>()
         if ((action == Action.CONNECT || action == Action.CHANGE_CONNECT) && Build.VERSION.SDK_INT >= 31) required += Manifest.permission.BLUETOOTH_CONNECT
@@ -252,7 +363,7 @@ open class MainActivity : Activity() {
         refreshPermissions()
         val needsFine = action == Action.IMPORT_ROUTE || action == Action.POSITION || (action == Action.CALCULATE && origin.selectedItemPosition == 0) || (action == Action.ROUTE && service?.routeUsesGps() == true)
         val allowed = (!needsFine || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) && ((action != Action.CONNECT && action != Action.CHANGE_CONNECT) || Build.VERSION.SDK_INT < 31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED)
-        if (action != null && allowed) perform(action) else hint.text = "Permiso denegado · puedes usar la simulación o concederlo en los ajustes de la app."
+        if (action != null && allowed) perform(action) else hint.text = "Permiso denegado · puedes concederlo en los ajustes de la app."
     }
     private fun refreshPermissions() {
         if (!::permissionInfo.isInitialized) return
@@ -322,15 +433,15 @@ open class MainActivity : Activity() {
         val target = destination ?: run { hint.text = "Elige primero un resultado de búsqueda"; return }
         val current = service ?: return
         startButton?.isEnabled = false
-        if (origin.selectedItemPosition == 1) { current.calculateRoute(target, true, current.routingEndpoint(), routeOptions); return }
-        if (current.hasFreshGpsFix()) { current.calculateRoute(target, false, current.routingEndpoint(), routeOptions); return }
+        if (origin.selectedItemPosition == 1) { current.calculateRoute(target, true, current.routingEndpoint(), routeOptions, stops.positions); return }
+        if (current.hasFreshGpsFix()) { current.calculateRoute(target, false, current.routingEndpoint(), routeOptions, stops.positions); return }
         current.setPhoneVisible(true); hint.text = "Esperando una posición GPS reciente…"; routeInfo.text = "Esperando una posición GPS reciente…"; routeLoading?.visibility = View.VISIBLE
         positionWait?.cancel()
         positionWait = scope.launch {
             try {
                 withTimeout(20_000) { current.gpsReady.first { it && current.hasFreshGpsFix() } }
                 ensureActive()
-                current.calculateRoute(target, false, current.routingEndpoint(), routeOptions)
+                current.calculateRoute(target, false, current.routingEndpoint(), routeOptions, stops.positions)
             } catch (cancelled: CancellationException) { currentCoroutineContext().ensureActive(); hint.text = "Sin GPS · activa ubicación y prueba de nuevo"; routeInfo.text = hint.text; routeLoading?.visibility = View.GONE; retryRouteButton?.visibility = View.VISIBLE }
         }
     }
@@ -446,9 +557,7 @@ open class MainActivity : Activity() {
                 ensureActive(); if (generation != searchGeneration) return@launch
                 hint.text = if (found.isEmpty()) "Sin resultados · añade ciudad o dirección" else "Elige un destino · © OpenStreetMap contributors"
                 resultScroll.visibility = if (found.isEmpty()) View.GONE else View.VISIBLE
-                found.forEach { result -> results.addView(button("${result.name}\n${result.sourceLabel}") {
-                    chooseDestination(result.position, result.name, result.attribution)
-                }.apply { maxLines = 3 }) }
+                found.forEach { result -> results.addView(resultRow(result.name, result.position, result.sourceLabel, result.attribution)) }
             } catch (cancelled: CancellationException) { currentCoroutineContext().ensureActive(); hint.text = "Búsqueda sin respuesta · vuelve a pulsar Buscar" }
             catch (error: Exception) { if (generation == searchGeneration) hint.text = if (error is java.io.IOException && error.message?.startsWith("Proveedor") == true) error.message else "No se pudo buscar · revisa consulta, Internet y proveedor" }
         }
@@ -462,7 +571,7 @@ open class MainActivity : Activity() {
             val found = try { unifiedSearch.searchOffline(searchCenter(), query).take(20) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { emptyList() }
             ensureActive(); if (generation != searchGeneration) return@launch
             results.removeAllViews(); resultScroll.visibility = if (found.isEmpty()) View.GONE else View.VISIBLE
-            found.forEach { result -> results.addView(button("${result.name}\n${result.sourceLabel}") { chooseDestination(result.position, result.name, result.attribution) }) }
+            found.forEach { result -> results.addView(resultRow(result.name, result.position, result.sourceLabel, result.attribution)) }
         }
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus && uiResumed) tryAutoConnect() }
@@ -499,16 +608,87 @@ open class MainActivity : Activity() {
         }.setNegativeButton("Cancelar", null).show()
     }
     private fun chooseDestination(point: GeoPoint, name: String, attribution: String) {
-        val current = service ?: run { hint.text = "Espera la conexión con el servicio"; return }
+        val current = service ?: run { hint.text = "NavFrame se está iniciando · inténtalo de nuevo"; return }
         cancelSearch(); importJob?.cancel(); positionWait?.cancel()
         updatingDestination = true
         try { searchQuery.setText(name.take(200)) } finally { updatingDestination = false }
         startRequested = false
-        current.selectSearchDestination(); startButton?.isEnabled = false; destination = point; destinationName = name
+        current.selectSearchDestination(); startButton?.isEnabled = false; destination = point; destinationName = name; stopSearchReturn = null
         hint.text = "Destino: $name · $attribution"
         results.removeAllViews(); resultScroll.visibility = View.GONE
         showRouteSheet()
         withPermissions(Action.CALCULATE)
+    }
+    /** Search result with a main action (destination) and a compact "+" to add it as an intermediate stop. */
+    private fun resultRow(name: String, position: GeoPoint, source: String, attribution: String) = row().apply {
+        addView(ui.listRow(name, source) { chooseDestination(position, name, attribution) }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(ui.secondaryButton("+") { addStop(position, name) }.apply { contentDescription = "Añadir como parada" }, LinearLayout.LayoutParams(dp(48), dp(48)))
+    }
+    /** Compact sheet for a long-pressed map point: go there or, with a route in progress, add it as a stop. */
+    private fun showMapPointSheet(point: GeoPoint) {
+        pickDialog?.dismiss()
+        phoneMap?.showPick(point)
+        var name = mapPointName(point)
+        val title = label(name, 18f)
+        val box = column().apply { setPadding(dp(16), dp(10), dp(16), dp(12)); addView(title) }
+        box.addView(ui.primaryButton("Ir aquí") { pickDialog?.dismiss(); chooseDestination(point, name, "Punto elegido en el mapa") }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        if (destination != null || !stops.isEmpty || stopSearchReturn != null) box.addView(ui.secondaryButton("Añadir parada") { pickDialog?.dismiss(); addStop(point, name) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val dialog = AlertDialog.Builder(this).setView(box).setNegativeButton("Cancelar", null).create()
+        dialog.setOnDismissListener { phoneMap?.showPick(null) }
+        pickDialog = dialog; dialog.show()
+        dialog.window?.apply { setBackgroundDrawable(rounded(0xFF17212D.toInt(), 24)); setGravity(android.view.Gravity.BOTTOM); setLayout(-1, -2) }
+        // A nearby offline place gives a better name; no network lookup is made.
+        scope.launch {
+            val near = try { placeRepository.search(point, limit = 1).firstOrNull()?.takeIf { (it.distanceMeters ?: Double.MAX_VALUE) <= MAP_POINT_PLACE_RADIUS_METERS } }
+                catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+            if (near != null && dialog.isShowing) { name = near.name; title.text = name }
+        }
+    }
+    private fun addStop(point: GeoPoint, name: String) {
+        val before = stops
+        stops = stops.add(RouteStop(name.take(80), point))
+        results.removeAllViews(); resultScroll.visibility = View.GONE
+        if (stops === before) { hint.text = "Parada no añadida · máximo $MAX_INTERMEDIATE_STOPS paradas y no repetidas"; return }
+        stopSearchReturn?.let { if (destination == null) { destination = it.first; destinationName = it.second } }
+        stopSearchReturn = null
+        if (destination == null) { phoneMap?.setStops(stops.positions); hint.text = "Parada ${stops.items.size}: $name · elige el destino final"; return }
+        hint.text = "Parada ${stops.items.size}: $name"
+        stopsChanged()
+    }
+    private fun clearStops() { stops = RouteStops(); stopSearchReturn = null; phoneMap?.setStops(emptyList()) }
+    /** Any change to the stop list invalidates the prepared route and calculates a new one. */
+    private fun stopsChanged() {
+        phoneMap?.setStops(stops.positions)
+        startButton?.isEnabled = false
+        service?.invalidateRoutePlan()
+        if (destination == null) return
+        if (routeDialog?.isShowing == true) renderStops() else showRouteSheet()
+        withPermissions(Action.CALCULATE)
+    }
+    private fun stopsSection(): View = column().also { stopsBox = it; renderStops() }
+    private fun renderStops() {
+        val box = stopsBox ?: return
+        box.removeAllViews()
+        if (!stops.isEmpty) box.addView(ui.sectionHeader("Paradas"))
+        stops.items.forEachIndexed { index, stop ->
+            fun small(text: String, description: String, enabled: Boolean, action: () -> Unit) = ui.textButton(text, action).apply { contentDescription = description; isEnabled = enabled; minWidth = dp(44); minimumWidth = dp(44); setPadding(dp(4), 0, dp(4), 0); alpha = if (enabled) 1f else 0.35f }
+            val line = row().apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+            line.addView(label("${index + 1}. ${stop.name}", 14f).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
+            line.addView(small("▲", "Subir parada ${index + 1}", index > 0) { stops = stops.move(index, -1); stopsChanged() })
+            line.addView(small("▼", "Bajar parada ${index + 1}", index < stops.items.lastIndex) { stops = stops.move(index, 1); stopsChanged() })
+            line.addView(small("✕", "Quitar parada ${index + 1}", true) { stops = stops.remove(index); stopsChanged() })
+            box.addView(line)
+        }
+        box.addView(ui.textButton("+ Añadir parada") { beginStopSearch() })
+    }
+    /** Closes the sheet so the rider can search (+ on a result), long-press the map or pick a place. */
+    private fun beginStopSearch() {
+        stopSearchReturn = destination?.let { it to destinationName }
+        routeDialog?.dismiss()
+        updatingDestination = true
+        try { searchQuery.setText("") } finally { updatingDestination = false }
+        searchQuery.requestFocus()
+        hint.text = "Busca la parada y pulsa + junto al resultado, o mantén pulsado en el mapa"
     }
     private fun compactAttribution(value: String): String = value.replace(" contributors", "").replace("Fuente online predeterminada incluida: ", "").take(150)
     private fun showRouteSheet() {
@@ -518,8 +698,10 @@ open class MainActivity : Activity() {
         (routeInfo.parent as? android.view.ViewGroup)?.removeView(routeInfo)
         val box = column().apply { setPadding(dp(16), dp(8), dp(16), dp(12)) }
         box.addView(label(destinationName, 22f))
-        box.addView(label("Perfil de ruta", 14f)); box.addView(profileButton)
-        box.addView(label("Origen", 14f)); box.addView(origin)
+        box.addView(stopsSection())
+        box.addView(ui.sectionHeader("Perfil de ruta")); box.addView(profileButton)
+        // Simulated origins are a developer tool; release builds always route from the GPS position.
+        if (BuildConfig.DEBUG) { box.addView(ui.sectionHeader("Origen")); box.addView(origin) }
         var previousOrigin = origin.selectedItemPosition
         origin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -530,8 +712,8 @@ open class MainActivity : Activity() {
         }
         routeLoading = ProgressBar(this).apply { visibility = View.GONE; contentDescription = "Calculando ruta" }; box.addView(routeLoading)
         box.addView(routeInfo)
-        retryRouteButton = button("Reintentar cálculo") { withPermissions(Action.CALCULATE) }.apply { visibility = View.GONE }; box.addView(retryRouteButton)
-        startButton = button("Iniciar") { withPermissions(Action.ROUTE) }.apply { background = rounded(0xFF50D5B6.toInt(), 16); setTextColor(0xFF0D191C.toInt()); isEnabled = service?.hasPreparedRoute() == true }; box.addView(startButton)
+        retryRouteButton = ui.secondaryButton("Reintentar cálculo") { withPermissions(Action.CALCULATE) }.apply { visibility = View.GONE }; box.addView(retryRouteButton)
+        startButton = ui.primaryButton("Iniciar") { withPermissions(Action.ROUTE) }.apply { isEnabled = service?.hasPreparedRoute() == true }; box.addView(startButton, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         val dialog = AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(box) }).setNegativeButton("Cerrar", null).create()
         routeDialog = dialog; dialog.show()
         dialog.window?.apply { setBackgroundDrawable(rounded(0xFF17212D.toInt(), 24)); setGravity(android.view.Gravity.BOTTOM); setLayout(-1, -2); setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) }
@@ -541,47 +723,61 @@ open class MainActivity : Activity() {
     private fun showPlaces() {
         placesDialog?.dismiss()
         val center = phoneMap?.center() ?: service?.navigationState?.value?.position?.takeIf { it != GeoPoint(0.0, 0.0) } ?: GeoPoint(43.36, -5.85)
-        val box = column().apply { setPadding(dp(16), 0, dp(16), 0) }
-        box.addView(label("Lugares offline OSM · Asturias incluido y regiones instaladas. Distancia en línea recta desde el centro del mapa. Elegir destino calcula la ruta por Internet.", 13f))
-        val category = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Todos") + PlaceCategory.entries.map { it.labelSpanish }) }
-        val query = edit("Nombre del lugar o negocio").apply { isSaveEnabled = false }
-        val status = label("Buscando en el catálogo local…", 13f)
-        val list = column()
-        box.addView(category); box.addView(query); box.addView(status)
-        box.addView(button("Ocultar marcadores") { placesGeneration++; placesJob?.cancel(); displayedPlaces = emptyList(); phoneMap?.setPlaces(emptyList()) })
-        box.addView(list)
-        val scroll = ScrollView(this).apply { addView(box) }
-        val dialog = AlertDialog.Builder(this).setTitle("Lugares cerca del mapa").setView(scroll).setPositiveButton("Cerrar", null).create()
+        val box = ui.body()
+        var selected: PlaceCategory? = null
+        var markersHidden = false
+        val toggle = ui.textButton("Ocultar marcadores") { }
+        box.addView(ui.row().apply {
+            addView(ui.caption("Cerca del centro del mapa", 13f), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(toggle, LinearLayout.LayoutParams(-2, dp(48)))
+        })
+        val query = ui.input("Buscar por nombre")
+        box.addView(query)
+        val chips = ui.row()
+        box.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(chips) })
+        val status = ui.caption("Buscando…", 13f)
+        val list = ui.column()
+        box.addView(status); box.addView(list)
+        box.addView(ui.caption("© OpenStreetMap contributors"))
+        val dialog = ui.dialog("Lugares cercanos", box)
         placesDialog = dialog
+        fun showMarkers(visible: Boolean) { markersHidden = !visible; toggle.text = if (visible) "Ocultar marcadores" else "Mostrar marcadores" }
         fun refresh(debounce: Boolean) {
             placesJob?.cancel(); val generation = ++placesGeneration
             val text = query.text.toString()
-            val selected = PlaceCategory.entries.getOrNull(category.selectedItemPosition - 1)
+            val category = selected
             placesJob = scope.launch {
                 try {
                     if (debounce) delay(250)
-                    status.text = "Consultando catálogo offline…"
-                    val found = placeRepository.search(center, selected, text)
+                    status.text = "Buscando…"
+                    val found = placeRepository.search(center, category, text)
                     ensureActive(); if (generation != placesGeneration) return@launch
-                    displayedPlaces = found; phoneMap?.setPlaces(found)
+                    displayedPlaces = found; phoneMap?.setPlaces(found); showMarkers(true)
                     list.removeAllViews()
                     status.text = when {
-                        !placeRepository.covers(center) -> "Sin catálogo instalado para este centro del mapa"
-                        found.isEmpty() -> "Sin resultados en los datos OSM incluidos"
-                        else -> "${found.size} lugares · ${if (text.isBlank()) "hasta 50 km" else "regiones instaladas"} · © OpenStreetMap contributors"
+                        !placeRepository.covers(center) -> "No hay datos de lugares para esta zona. Descarga una región en Mapas offline."
+                        found.isEmpty() -> "Sin resultados"
+                        else -> if (found.size == 1) "1 lugar" else "${found.size} lugares"
                     }
-                    found.forEach { place ->
-                        val distance = placeDistance(place)
-                        list.addView(button("${place.name}\n${place.category.labelSpanish} · $distance${place.address?.let { " · $it" } ?: ""}") { showPlaceDetails(place) }.apply { maxLines = 3 })
+                    found.forEachIndexed { index, place ->
+                        if (index > 0) list.addView(ui.divider())
+                        list.addView(ui.listRow(place.name, listOfNotNull(place.category.labelSpanish, placeDistance(place), place.address).joinToString(" · ")) { showPlaceDetails(place) })
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { if (generation == placesGeneration) status.text = "No se pudo leer el catálogo local · abre Lugares de nuevo" }
+                catch (_: Exception) { if (generation == placesGeneration) status.text = "No se pudieron leer los lugares. Ábrelos de nuevo." }
             }
         }
-        category.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) { refresh(false) }
-            override fun onNothingSelected(parent: AdapterView<*>?) { }
+        fun renderChips() {
+            chips.removeAllViews()
+            (listOf<PlaceCategory?>(null) + PlaceCategory.entries).forEach { category ->
+                chips.addView(ui.chip(category?.labelSpanish ?: "Todos", selected == category) { selected = category; renderChips(); refresh(false) }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+            }
         }
+        toggle.setOnClickListener {
+            if (markersHidden) refresh(false)
+            else { placesGeneration++; placesJob?.cancel(); displayedPlaces = emptyList(); phoneMap?.setPlaces(emptyList()); showMarkers(false) }
+        }
+        renderChips()
         query.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) { }
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refresh(true) }
@@ -592,17 +788,20 @@ open class MainActivity : Activity() {
     }
     private fun placeDistance(place: OfflinePlace): String = place.distanceMeters?.let { if (it < 1000) "${it.toInt()} m" else "%.1f km".format(java.util.Locale.ROOT, it / 1000) } ?: "distancia no disponible"
     private fun showPlaceDetails(place: OfflinePlace) {
-        val text = listOfNotNull(place.category.labelSpanish + " · " + placeDistance(place) + " en línea recta", place.address?.let { "Dirección OSM: $it" }, place.openingHours?.let { "Horario OSM: $it\nNo se comprueba si está abierto ahora." }, place.website?.let { "Web OSM: $it" }, place.phone?.let { "Teléfono OSM: $it" }, "© OpenStreetMap contributors · extracto 28/09/2026. Los datos pueden faltar o haber cambiado.").joinToString("\n\n")
-        val box = column().apply { setPadding(dp(16), 0, dp(16), 0); addView(label(text, 14f)) }
+        val box = ui.body()
+        box.addView(ui.caption(place.category.labelSpanish + " · " + placeDistance(place) + " en línea recta", 14f))
+        place.address?.let { box.addView(ui.divider()); box.addView(ui.settingRow("Dirección", it, value = null) { }.apply { isClickable = false }) }
+        place.openingHours?.let { box.addView(ui.divider()); box.addView(ui.settingRow("Horario", "$it\nNo se comprueba si está abierto ahora.", value = null) { }.apply { isClickable = false }) }
         place.website?.let { value ->
             val uri = runCatching { Uri.parse(value.trim()) }.getOrNull()
-            if (uri?.scheme?.lowercase() in listOf("http", "https") && !uri?.host.isNullOrBlank()) box.addView(button("Abrir web") { try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (_: ActivityNotFoundException) { hint.text = "No hay navegador disponible" } })
+            if (uri?.scheme?.lowercase() in listOf("http", "https") && !uri?.host.isNullOrBlank()) { box.addView(ui.divider()); box.addView(ui.settingRow("Abrir web", uri?.host) { try { startActivity(Intent(Intent.ACTION_VIEW, uri)) } catch (_: ActivityNotFoundException) { hint.text = "No hay navegador disponible" } }) }
         }
-        place.phone?.takeIf { it.length <= 100 && it.matches(Regex("[+0-9() .;/-]+")) }?.let { value -> box.addView(button("Marcar teléfono") { try { startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", value, null))) } catch (_: ActivityNotFoundException) { hint.text = "No hay aplicación de teléfono" } }) }
-        AlertDialog.Builder(this).setTitle(place.name).setView(ScrollView(this).apply { addView(box) }).setPositiveButton("Elegir destino") { _, _ ->
+        place.phone?.takeIf { it.length <= 100 && it.matches(Regex("[+0-9() .;/-]+")) }?.let { value -> box.addView(ui.divider()); box.addView(ui.settingRow("Llamar", value) { try { startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", value, null))) } catch (_: ActivityNotFoundException) { hint.text = "No hay aplicación de teléfono" } }) }
+        box.addView(ui.caption("© OpenStreetMap contributors · los datos pueden faltar o haber cambiado."))
+        AlertDialog.Builder(this).setTitle(place.name).setView(ui.scroll(box)).setPositiveButton("Elegir destino") { _, _ ->
             placesDialog?.dismiss()
             chooseDestination(place.position, place.name, "© OpenStreetMap contributors")
-        }.setNegativeButton("Cerrar", null).show()
+        }.setNeutralButton("Añadir parada") { _, _ -> placesDialog?.dismiss(); addStop(place.position, place.name) }.setNegativeButton("Cerrar", null).create().also { d -> d.window?.setBackgroundDrawable(ui.rounded(Ui.SURFACE, 24)) }.show()
     }
     private fun chooseMotorcycle() {
         try {
@@ -616,16 +815,17 @@ open class MainActivity : Activity() {
             }.setNegativeButton("Cerrar", null).setNeutralButton("Desconectar TFT") { _, _ -> service?.disconnect() }.show()
         } catch (_: SecurityException) { refreshPermissions(); hint.text = "Bluetooth necesita permiso de dispositivos cercanos" }
     }
+    private fun languageName(selection: String): String =
+        GuidanceLanguage.entries.firstOrNull { it.tag == selection }?.nativeName ?: "Idioma del sistema"
     private fun showSettings() {
         val current = service ?: return
-        val content = column().apply { setPadding(dp(16), 0, dp(16), 0) }
-        fun entry(title: String, initial: String): EditText { content.addView(label(title, 14f)); return edit(title).apply { setText(initial); content.addView(this) } }
-        content.addView(Switch(this).apply {
-            text = "Indicaciones de voz"
-            isChecked = current.voiceEnabled.value
-            setOnCheckedChangeListener { _, enabled -> current.setVoiceEnabled(enabled) }
-        })
-        content.addView(button("Idioma de voz y ruta · ${current.voiceLanguageSelection()}") {
+        val content = ui.body()
+        // Navigation: voice, language and alerts.
+        content.addView(ui.sectionHeader("Navegación"))
+        content.addView(ui.switchRow("Indicaciones de voz", null, current.voiceEnabled.value) { current.setVoiceEnabled(it) })
+        content.addView(ui.divider())
+        var languageRow: LinearLayout? = null
+        languageRow = ui.settingRow("Idioma de voz y ruta", value = languageName(current.voiceLanguageSelection())) {
             val selections = listOf(NavigationVoicePreferences.SYSTEM) + GuidanceLanguage.entries.map { it.tag }
             val names = listOf("Idioma del sistema / System language") + GuidanceLanguage.entries.map { it.nativeName }
             AlertDialog.Builder(this).setTitle("Idioma de navegación / Navigation language")
@@ -633,80 +833,137 @@ open class MainActivity : Activity() {
                     current.setVoiceLanguage(selections[index])
                     hint.text = "Idioma guardado · se aplicará a la próxima ruta / Applies to the next route"
                     dialog.dismiss()
+                    languageRow?.let { ui.valueOf(it)?.text = languageName(selections[index]) }
                 }.setNegativeButton("Cerrar", null).show()
-        })
-        val voiceStatusLabel = label(current.voiceStatus.value, 13f)
-        content.addView(voiceStatusLabel)
-        content.addView(button("Configurar voz de Android") {
+        }
+        content.addView(languageRow)
+        content.addView(ui.divider())
+        val voiceRow = ui.settingRow("Voz de Android", current.voiceStatus.value, value = "›") {
             try { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
             catch (_: ActivityNotFoundException) { openAppSettings() }
-        })
-        content.addView(label("Zoom del mapa en la pantalla de la moto", 14f))
-        val zoomLabel = label("", 13f)
+        }
+        content.addView(voiceRow)
+        content.addView(ui.divider())
+        val alertPreferences = getSharedPreferences("navigation_alerts", MODE_PRIVATE)
+        content.addView(ui.switchRow("Avisos de radares fijos", "Datos comunitarios de OpenStreetMap, incompletos. Comprueba la normativa y respeta siempre las señales.", alertPreferences.getBoolean("radars_enabled", false)) { alertPreferences.edit().putBoolean("radars_enabled", it).apply() })
+        content.addView(ui.caption("Radares: © OpenStreetMap contributors · ODbL"))
+
+        // Motorcycle display: TFT zoom and Yamaha connection.
+        content.addView(ui.sectionHeader("Pantalla de la moto"))
+        val zoomLabel = ui.caption("", 13f)
         fun showZoom(message: String = "") { zoomLabel.text = message.ifEmpty { if (current.tftZoomOffset == 0.0) "Automático según velocidad" else "Automático %+.1f".format(java.util.Locale("es", "ES"), current.tftZoomOffset) } }
-        content.addView(row().apply {
-            addView(button("−") { current.adjustTftZoom(-1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("mínimo") }.orEmpty()) }.apply { contentDescription = "Alejar mapa TFT" }, LinearLayout.LayoutParams(0, dp(48), 1f))
-            addView(button("Auto") { current.adjustTftZoom(-(current.tftZoomOffset / TftCameraPolicy.ZOOM_STEP).toInt()); showZoom() }.apply { contentDescription = "Restablecer zoom TFT" }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, dp(8), 0) })
-            addView(button("+") { current.adjustTftZoom(1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("máximo") }.orEmpty()) }.apply { contentDescription = "Acercar mapa TFT" }, LinearLayout.LayoutParams(0, dp(48), 1f))
+        content.addView(column().apply {
+            setPadding(dp(4), dp(8), dp(4), 0)
+            addView(label("Zoom del mapa", 16f))
+            addView(zoomLabel)
+        })
+        content.addView(ui.row().apply {
+            setPadding(0, 0, 0, dp(8))
+            addView(ui.secondaryButton("−") { current.adjustTftZoom(-1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("mínimo") }.orEmpty()) }.apply { contentDescription = "Alejar mapa de la moto" }, LinearLayout.LayoutParams(0, dp(48), 1f))
+            addView(ui.secondaryButton("Auto") { current.adjustTftZoom(-(current.tftZoomOffset / TftCameraPolicy.ZOOM_STEP).toInt()); showZoom() }.apply { contentDescription = "Restablecer zoom automático de la moto" }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, dp(8), 0) })
+            addView(ui.secondaryButton("+") { current.adjustTftZoom(1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("máximo") }.orEmpty()) }.apply { contentDescription = "Acercar mapa de la moto" }, LinearLayout.LayoutParams(0, dp(48), 1f))
         })
         showZoom()
-        content.addView(zoomLabel)
-        val routeEndpoint = entry("Servidor Valhalla HTTPS", current.routingEndpoint())
-        val geocoderEndpoint = entry("Servidor búsqueda HTTPS", getSharedPreferences("geocoder", MODE_PRIVATE).getString("endpoint", NominatimGeocoder.DEFAULT_ENDPOINT) ?: NominatimGeocoder.DEFAULT_ENDPOINT)
-        val catalogPreferences = getSharedPreferences("regional_downloads", MODE_PRIVATE)
-        val catalogUrl = entry("Catálogo de regiones HTTPS · repositorio de confianza", catalogPreferences.getString("url", DEFAULT_REGIONAL_CATALOG) ?: DEFAULT_REGIONAL_CATALOG)
-        content.addView(button("Guardar catálogo de regiones") {
-            try {
-                val address = catalogUrl.text.toString().trim()
-                if (address.isNotEmpty()) RegionalDownloadManager.validateAddress(address)
-                catalogPreferences.edit().putString("url", address).apply()
-                hint.text = "Catálogo guardado"
-            } catch (_: Exception) { hint.text = "Revisa la URL HTTPS del catálogo" }
+        content.addView(ui.divider())
+        val bikeRow = ui.settingRow("Yamaha", motorcyclePreferences.getString("name", null) ?: "Sin seleccionar", value = "Cambiar") { withPermissions(Action.CHANGE_CONNECT) }
+        content.addView(bikeRow)
+        content.addView(ui.divider())
+        content.addView(ui.switchRow("Conectar automáticamente", null, motorcyclePreferences.getBoolean("auto", true)) { enabled -> motorcyclePreferences.edit().putBoolean("auto", enabled).apply(); if (enabled) { motorcyclePreferences.edit().putBoolean("paused", false).apply(); tryAutoConnect() } })
+        content.addView(ui.divider())
+        content.addView(ui.settingRow("Desconectar", value = null) { service?.disconnect() })
+        content.addView(ui.divider())
+        content.addView(ui.settingRow("Olvidar esta Yamaha", value = null) {
+            service?.disconnect(); motorcyclePreferences.edit().remove("address").remove("name").apply(); hint.text = "Yamaha olvidada"
+            ui.subtitleOf(bikeRow)?.text = "Sin seleccionar"
         })
-        val source = current.mapSource()
-        val style = entry("Estilo de mapa HTTPS · vacío para predeterminado", if (source.uri.startsWith("asset://")) "" else source.uri)
-        content.addView(label("Créditos obligatorios del proveedor: ${source.attribution} (no editables)", 13f))
-        content.addView(button("Guardar servidores y mapa") {
-            try {
-                ValhallaRoutingEngine.validateEndpoint(routeEndpoint.text.toString()); NominatimGeocoder.validateEndpoint(geocoderEndpoint.text.toString())
-                getSharedPreferences("routing", MODE_PRIVATE).edit().putString("endpoint", routeEndpoint.text.toString().trim()).apply()
-                getSharedPreferences("geocoder", MODE_PRIVATE).edit().putString("endpoint", geocoderEndpoint.text.toString().trim()).apply()
-                current.saveMapSource(style.text.toString(), source.attribution); phoneMap?.loadStyle(current.mapSource()); phoneMap?.refreshPlaces(); credits.text = compactAttribution(current.mapSource().attribution)
-                hint.text = "Configuración guardada"
-            } catch (_: Exception) { hint.text = "Revisa endpoints y estilo HTTPS" }
-        })
-        content.addView(label("Yamaha: ${motorcyclePreferences.getString("name", "sin seleccionar")}", 14f))
-        content.addView(Switch(this).apply { text = "Conectar Yamaha automáticamente"; isChecked = motorcyclePreferences.getBoolean("auto", true); setOnCheckedChangeListener { _, enabled -> motorcyclePreferences.edit().putBoolean("auto", enabled).apply(); if (enabled) { motorcyclePreferences.edit().putBoolean("paused", false).apply(); tryAutoConnect() } } })
-        content.addView(button("Cambiar Yamaha") { withPermissions(Action.CHANGE_CONNECT) })
-        content.addView(button("Olvidar Yamaha") { service?.disconnect(); motorcyclePreferences.edit().remove("address").remove("name").apply(); hint.text = "Yamaha olvidada" })
-        content.addView(button("Desconectar Yamaha") { service?.disconnect() })
-        content.addView(button("Mapas offline") { showOfflineMaps() })
-        content.addView(button("Permisos de NavFrame") { openAppSettings() })
-        val alertPreferences = getSharedPreferences("navigation_alerts", MODE_PRIVATE)
-        content.addView(Switch(this).apply {
-            text = "Avisos de posibles radares fijos"
-            isChecked = alertPreferences.getBoolean("radars_enabled", false)
-            setOnCheckedChangeListener { _, enabled -> alertPreferences.edit().putBoolean("radars_enabled", enabled).apply() }
-        })
-        content.addView(label("Datos comunitarios OSM, incompletos. Distancia aproximada; comprueba la normativa del país y respeta siempre las señales. © OpenStreetMap contributors · ODbL", 12f))
-        content.addView(button("Ajustes de ubicación") { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) })
-        content.addView(button("Batería · optimización") { try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: ActivityNotFoundException) { openAppSettings() } })
-        content.addView(label("Para pantalla apagada en Xiaomi, permite batería sin restricciones. La app no cambia estos ajustes.", 13f))
-        content.addView(button("Opciones avanzadas") { showAdvanced() })
-        val scroll = ScrollView(this).apply { addView(content) }
-        val dialog = AlertDialog.Builder(this).setTitle("Configuración").setView(scroll).setPositiveButton("Cerrar", null).create()
-        val voiceObserver = scope.launch { current.voiceStatus.collect { voiceStatusLabel.text = it } }
+
+        // Maps.
+        content.addView(ui.sectionHeader("Mapas"))
+        content.addView(ui.settingRow("Mapas offline", "Descargar regiones e importar paquetes") { showOfflineMaps() })
+
+        // System.
+        content.addView(ui.sectionHeader("Sistema"))
+        content.addView(ui.settingRow("Permisos de NavFrame", permissionInfo.text.toString().replace(" · tocar para ajustes", "").ifEmpty { null }) { openAppSettings() })
+        content.addView(ui.divider())
+        content.addView(ui.settingRow("Ajustes de ubicación") { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) })
+        content.addView(ui.divider())
+        content.addView(ui.settingRow("Batería", "Para navegar con la pantalla apagada, permite el uso sin restricciones (p. ej. en Xiaomi).") { try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (_: ActivityNotFoundException) { openAppSettings() } })
+
+        content.addView(ui.divider().apply { (layoutParams as LinearLayout.LayoutParams).topMargin = dp(20) })
+        content.addView(ui.settingRow("Avanzado") { showAdvanced() })
+        val dialog = ui.dialog("Ajustes", content)
+        val voiceObserver = scope.launch { current.voiceStatus.collect { ui.subtitleOf(voiceRow)?.text = it } }
         dialog.setOnDismissListener { voiceObserver.cancel() }
         dialog.show()
     }
+    /** Server and map-style addresses. Reachable only from Avanzado; one Save, one reset. */
+    private fun showServers() {
+        val current = service ?: return
+        val geocoderPreferences = getSharedPreferences("geocoder", MODE_PRIVATE)
+        val catalogPreferences = getSharedPreferences("regional_downloads", MODE_PRIVATE)
+        val source = current.mapSource()
+        val content = ui.body()
+        content.addView(ui.caption("Cambiar estas direcciones puede dejar sin funcionar rutas, búsquedas o mapas. Todas deben usar HTTPS.", 13f))
+        fun field(title: String, initial: String): EditText { content.addView(ui.fieldLabel(title)); return ui.input(title).apply { setText(initial); content.addView(this) } }
+        val routeEndpoint = field("Servidor de rutas (Valhalla)", current.routingEndpoint())
+        val geocoderEndpoint = field("Servidor de búsqueda (Nominatim)", geocoderPreferences.getString("endpoint", NominatimGeocoder.DEFAULT_ENDPOINT) ?: NominatimGeocoder.DEFAULT_ENDPOINT)
+        val catalogUrl = field("Catálogo de regiones", catalogPreferences.getString("url", DEFAULT_REGIONAL_CATALOG) ?: DEFAULT_REGIONAL_CATALOG)
+        val style = field("Estilo de mapa (vacío para el predeterminado)", if (source.uri.startsWith("asset://")) "" else source.uri)
+        content.addView(ui.caption("Créditos del proveedor: ${source.attribution} (no editables)"))
+        lateinit var dialog: AlertDialog
+        content.addView(ui.primaryButton("Guardar") {
+            try {
+                ValhallaRoutingEngine.validateEndpoint(routeEndpoint.text.toString()); NominatimGeocoder.validateEndpoint(geocoderEndpoint.text.toString())
+                val address = catalogUrl.text.toString().trim()
+                if (address.isNotEmpty()) RegionalDownloadManager.validateAddress(address)
+                getSharedPreferences("routing", MODE_PRIVATE).edit().putString("endpoint", routeEndpoint.text.toString().trim()).apply()
+                geocoderPreferences.edit().putString("endpoint", geocoderEndpoint.text.toString().trim()).apply()
+                catalogPreferences.edit().putString("url", address).apply()
+                current.saveMapSource(style.text.toString(), source.attribution); phoneMap?.loadStyle(current.mapSource()); phoneMap?.refreshPlaces(); credits.text = compactAttribution(current.mapSource().attribution)
+                hint.text = "Configuración guardada"
+                dialog.dismiss()
+            } catch (_: Exception) { hint.text = "Revisa las direcciones: deben ser HTTPS válidas" }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) })
+        content.addView(ui.textButton("Restaurar valores predeterminados") {
+            try {
+                getSharedPreferences("routing", MODE_PRIVATE).edit().remove("endpoint").apply()
+                geocoderPreferences.edit().remove("endpoint").apply()
+                catalogPreferences.edit().remove("url").apply()
+                current.saveMapSource("", source.attribution); phoneMap?.loadStyle(current.mapSource()); phoneMap?.refreshPlaces(); credits.text = compactAttribution(current.mapSource().attribution)
+                hint.text = "Valores predeterminados restaurados"
+                dialog.dismiss()
+            } catch (_: Exception) { hint.text = "No se pudieron restaurar los valores" }
+        }, LinearLayout.LayoutParams(-1, -2))
+        dialog = ui.dialog("Servidores y fuentes de mapa", content, "Cancelar")
+        dialog.show()
+    }
     private fun showAdvanced() {
-        val choices = arrayOf("Conectar simulador TFT", "Prueba TFT nativa", "Navegación sintética", "Mapa DEMO sin ruta", "Recalcular ruta GPS", "Detener toda navegación", "Keepalive TFT 0,5 s", "Keepalive TFT 1 s", "Keepalive TFT 2 s", "Introducir destino por coordenadas", "Ver imagen TFT")
-        AlertDialog.Builder(this).setTitle("Opciones avanzadas").setItems(choices) { _, index -> when(index) {
-            0 -> service?.connectFake(); 1 -> service?.sendTestFrame(false); 2 -> service?.startDemo(); 3 -> service?.startDemo(true); 4 -> service?.requestReroute(); 5 -> service?.stopNavigation(); 6 -> service?.setInterval(500); 7 -> service?.setInterval(1_000); 8 -> service?.setInterval(2_000); 9 -> coordinates(); 10 -> {
+        val content = ui.body()
+        content.addView(ui.settingRow("Servidores y fuentes de mapa", "Rutas, búsqueda, catálogo y estilo de mapa") { showServers() })
+        content.addView(ui.divider())
+        content.addView(ui.settingRow("Destino por coordenadas") { coordinates() })
+        content.addView(ui.divider())
+        content.addView(ui.settingRow("Diagnóstico del mapa TFT", "Estado e historial para soporte") { showMapDiagnostic() })
+        content.addView(ui.divider())
+        content.addView(ui.settingRow("Detener toda navegación", value = null) { service?.stopNavigation(); hint.text = "Navegación detenida" })
+        if (BuildConfig.DEBUG) {
+            content.addView(ui.sectionHeader("Herramientas de desarrollo"))
+            fun tool(title: String, action: () -> Unit) { content.addView(ui.settingRow(title, value = null) { action() }); content.addView(ui.divider()) }
+            tool("Conectar simulador TFT") { service?.connectFake() }
+            tool("Prueba TFT nativa") { service?.sendTestFrame(false) }
+            tool("Navegación sintética") { service?.startDemo() }
+            tool("Mapa DEMO sin ruta") { service?.startDemo(true) }
+            tool("Recalcular ruta GPS") { service?.requestReroute() }
+            tool("Keepalive TFT…") {
+                val intervals = longArrayOf(500, 1_000, 2_000)
+                AlertDialog.Builder(this).setTitle("Keepalive TFT").setItems(arrayOf("0,5 s", "1 s", "2 s")) { _, which -> service?.setInterval(intervals[which]) }.setNegativeButton("Cerrar", null).show()
+            }
+            tool("Ver imagen TFT") {
                 val preview = TftPreviewView(this); service?.lastFrame?.value?.let { preview.showFrame(it) }
                 AlertDialog.Builder(this).setTitle("Imagen TFT 480 × 240").setView(preview).setPositiveButton("Cerrar", null).show()
             }
-        } }.setNegativeButton("Cerrar", null).show()
+        }
+        ui.dialog("Avanzado", content).show()
     }
     private fun coordinates() {
         val box = column(); val latitude = edit("Latitud"); val longitude = edit("Longitud"); box.addView(latitude); box.addView(longitude)
@@ -716,9 +973,19 @@ open class MainActivity : Activity() {
         }.setNegativeButton("Cancelar", null).show()
     }
     private fun showInfo() {
-        val text = "NavFrame ${BuildConfig.VERSION_NAME} · mapas OpenStreetMap. Móvil y Yamaha comparten estado; el TFT se renderiza directamente a 480 × 240, sin captura de pantalla.\n\nLa simulación usa posiciones ficticias. Calcular rutas y buscar direcciones necesita conexión; los mapas y lugares incluidos de Asturias funcionan sin conexión.\n\nNominatim recibe el texto de búsqueda, no tu GPS. No escribas información personal o confidencial. Las peticiones se limitan a 1 por segundo y se guardan en caché.\n\nNaviLite adaptado de Pillion · PolyForm Noncommercial 1.0.0\nRequired Notice: Copyright 2026 the Pillion authors\n\nFuente online predeterminada incluida: OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors.\n\nAsturias offline: datos © OpenStreetMap contributors, extracto Geofabrik 28/09/2026, licencia ODbL. Límites 42,9–43,75 N / 7,2–4,45 O; zoom 6–14. Tipografía Noto Sans, SIL OFL 1.1."
-        val box = column().apply { setPadding(dp(16), 0, dp(16), 0); addView(label(text + "\n\nFuente activa: ${service?.mapSource()?.attribution ?: ConfiguredMapDataSource.DEFAULT_ATTRIBUTION}\nSi una fuente personalizada no declara atribución, corrige el estilo en Ajustes.", 14f)); addView(button("Diagnóstico del mapa TFT") { showMapDiagnostic() }) }
-        AlertDialog.Builder(this).setTitle("Información y licencias").setView(ScrollView(this).apply { addView(box) }).setPositiveButton("Cerrar", null).setNeutralButton("Licencias") { _, _ -> showLicenses() }.setNegativeButton("Política búsqueda") { _, _ -> openUrl("https://operations.osmfoundation.org/policies/nominatim/") }.show()
+        val box = ui.body()
+        box.addView(label("NavFrame ${BuildConfig.VERSION_NAME}", 20f))
+        box.addView(ui.caption("Navegación en moto para la pantalla TFT de Yamaha, con mapas de OpenStreetMap.", 14f))
+        box.addView(ui.sectionHeader("Datos y privacidad"))
+        box.addView(ui.caption("Calcular rutas y buscar direcciones necesita conexión; los mapas y lugares de Asturias incluidos funcionan sin ella.", 13f))
+        box.addView(ui.caption("La búsqueda online envía solo el texto escrito a Nominatim, no tu posición GPS. No escribas datos personales. Nominatim admite 1 petición por segundo y las respuestas se guardan en caché.", 13f))
+        box.addView(ui.sectionHeader("Créditos"))
+        box.addView(ui.caption("Mapa activo: ${service?.mapSource()?.attribution ?: ConfiguredMapDataSource.DEFAULT_ATTRIBUTION}", 13f))
+        box.addView(ui.caption("Fuente online predeterminada: OpenFreeMap · © OpenMapTiles · © OpenStreetMap contributors.", 13f))
+        box.addView(ui.caption("Asturias sin conexión: datos © OpenStreetMap contributors, extracto Geofabrik 28/09/2026, licencia ODbL. Tipografía Noto Sans, SIL OFL 1.1.", 13f))
+        box.addView(ui.caption("NaviLite adaptado de Pillion · PolyForm Noncommercial 1.0.0\nRequired Notice: Copyright 2026 the Pillion authors", 13f))
+        AlertDialog.Builder(this).setTitle("Información y licencias").setView(ui.scroll(box)).setPositiveButton("Cerrar", null).setNeutralButton("Licencias") { _, _ -> showLicenses() }.setNegativeButton("Política de búsqueda") { _, _ -> openUrl("https://operations.osmfoundation.org/policies/nominatim/") }.create()
+            .also { d -> d.setOnShowListener { d.window?.setBackgroundDrawable(ui.rounded(Ui.SURFACE, 24)) } }.show()
     }
     private fun showMapDiagnostic() {
         scope.launch {
@@ -748,29 +1015,44 @@ open class MainActivity : Activity() {
     }
     private fun showOfflineMaps() {
         offlineDialog?.dismiss()
-        val box = column().apply { setPadding(dp(16), 0, dp(16), 0) }
-        box.addView(label("Paquetes regionales locales: mapa y lugares OSM juntos. Importa un archivo .navframe para instalar o añadir una actualización; las versiones anteriores se conservan. Rutas y búsqueda de direcciones necesitan Internet. Límite total: 1 GiB.", 14f))
-        box.addView(button("Descargar regiones por país") { showRegionalCatalog() })
-        box.addView(button("Importar/actualizar región (.navframe)") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 74) })
-        box.addView(button("Instalar Asturias incluido") { importOffline { offlineManager.installBundledAsturias() } })
-        box.addView(button("Importar PMTiles NavFrame") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 73) })
-        box.addView(button("Cancelar instalación/importación") { offlineTask?.cancel(); hint.text = "Importación cancelada" })
-        box.addView(button("Usar mapa online predeterminado") { selectMapSource(TileSource("asset://map/tft-style.json", ConfiguredMapDataSource.DEFAULT_ATTRIBUTION)) })
-        val regionalPacks = column(); box.addView(regionalPacks)
-        val installProgress = label("", 13f); box.addView(installProgress)
-        val packs = column(); box.addView(packs)
-        val scroll = ScrollView(this).apply { addView(box) }
-        val dialog = AlertDialog.Builder(this).setTitle("Mapas offline").setView(scroll).setPositiveButton("Cerrar", null).create()
+        val box = ui.body()
+        box.addView(ui.caption("Mapas y lugares sin conexión. Las rutas y la búsqueda de direcciones siguen necesitando Internet.", 13f))
+        box.addView(ui.sectionHeader("Añadir mapas"))
+        box.addView(ui.settingRow("Descargar regiones", "Catálogo por país") { showRegionalCatalog() })
+        box.addView(ui.divider())
+        box.addView(ui.settingRow("Importar región", "Archivo .navframe nuevo o actualizado") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 74) })
+        box.addView(ui.divider())
+        box.addView(ui.settingRow("Instalar Asturias incluido") { importOffline { offlineManager.installBundledAsturias() } })
+        box.addView(ui.divider())
+        box.addView(ui.settingRow("Importar PMTiles NavFrame") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE), 73) })
+        box.addView(ui.divider())
+        box.addView(ui.settingRow("Usar mapa online", "Predeterminado, necesita Internet", value = null) { selectMapSource(TileSource("asset://map/tft-style.json", ConfiguredMapDataSource.DEFAULT_ATTRIBUTION)) })
+        val installProgress = ui.caption("", 13f)
+        box.addView(ui.row().apply {
+            addView(installProgress, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(ui.textButton("Cancelar importación") { offlineTask?.cancel(); hint.text = "Importación cancelada" })
+        })
+        box.addView(ui.sectionHeader("Instalados"))
+        val regionalPacks = ui.column(); box.addView(regionalPacks)
+        val packs = ui.column(); box.addView(packs)
+        box.addView(ui.caption("Límite total: 1 GiB. Las versiones anteriores de una región se conservan."))
+        val dialog = ui.dialog("Mapas offline", box)
         offlineDialog = dialog
+        fun installedRow(title: String, subtitle: String, use: (() -> Unit)?, delete: (() -> Unit)?): View = ui.column().apply {
+            addView(ui.settingRow(title, subtitle, value = null) { }.apply { isClickable = false })
+            addView(ui.row().apply {
+                use?.let { addView(ui.textButton("Usar") { it() }.apply { contentDescription = "Usar $title" }) }
+                delete?.let { addView(ui.textButton("Borrar") { it() }.apply { contentDescription = "Borrar $title"; setTextColor(0xFFFF9C9C.toInt()) }) }
+            })
+            addView(ui.divider())
+        }
         val collector = scope.launch {
             offlineManager.packs.collect { regions ->
                 packs.removeAllViews()
                 regions.forEach { pack ->
                     val size = "%.1f MiB".format(java.util.Locale.ROOT, pack.completedBytes / 1048576.0)
-                    packs.addView(label("${pack.name} · $size · ${if (pack.state == OfflinePackState.READY) "listo" else "copiando…"}", 14f))
-                    if (pack.state == OfflinePackState.READY) {
-                        packs.addView(button("Usar ${pack.name}") { selectMapSource(pack.source) })
-                        packs.addView(button("Borrar ${pack.name}") {
+                    val ready = pack.state == OfflinePackState.READY
+                    packs.addView(installedRow(pack.name, "$size · ${if (ready) "listo" else "copiando…"}", if (ready) ({ selectMapSource(pack.source); Unit }) else null, if (!ready) null else ({
                             scope.launch {
                                 try {
                                     if (service?.mapSource()?.uri == pack.source.uri) {
@@ -782,8 +1064,7 @@ open class MainActivity : Activity() {
                                     hint.text = "Paquete offline borrado"
                                 } catch (_: Exception) { hint.text = "No se pudo borrar el paquete" }
                             }
-                        })
-                    }
+                        })))
                 }
             }
         }
@@ -791,9 +1072,8 @@ open class MainActivity : Activity() {
             regionalManager.regions.collect { regions ->
                 regionalPacks.removeAllViews()
                 regions.forEach { region ->
-                    regionalPacks.addView(label("${region.manifest.name} · ${region.manifest.version} · OSM ${region.manifest.osmTimestamp.take(10)} · %.1f MiB · mapa y lugares".format(java.util.Locale.ROOT, region.bytes / 1048576.0), 14f))
-                    regionalPacks.addView(button("Usar ${region.manifest.name} ${region.manifest.version}") { selectMapSource(region.source) })
-                    regionalPacks.addView(button("Borrar ${region.manifest.name} ${region.manifest.version}") {
+                    val title = "${region.manifest.name} ${region.manifest.version}"
+                    regionalPacks.addView(installedRow(title, "%.1f MiB · datos OSM ${region.manifest.osmTimestamp.take(10)} · mapa y lugares".format(java.util.Locale.ROOT, region.bytes / 1048576.0), { selectMapSource(region.source); Unit }, {
                         scope.launch {
                             try {
                                 if (service?.mapSource()?.uri == region.source.uri) {
@@ -806,7 +1086,7 @@ open class MainActivity : Activity() {
                                 hint.text = "Región borrada"
                             } catch (_: Exception) { hint.text = "No se pudo borrar la región" }
                         }
-                    })
+                    }))
                 }
             }
         }
@@ -819,28 +1099,28 @@ open class MainActivity : Activity() {
     }
     private fun showRegionalCatalog() {
         val address = getSharedPreferences("regional_downloads", MODE_PRIVATE).getString("url", DEFAULT_REGIONAL_CATALOG).orEmpty()
-        val box = column().apply { setPadding(dp(16), 0, dp(16), 0) }
-        val query = edit("Buscar país o región")
+        val box = ui.body()
+        val query = ui.input("Buscar país o región")
         box.addView(query)
-        val status = label("Cargando catálogo…", 14f); box.addView(status)
-        val rows = column(); box.addView(rows)
-        val progress = label("", 13f); box.addView(progress)
-        box.addView(button("Cancelar descarga") { offlineTask?.cancel() })
-        box.addView(label("Mantén NavFrame abierto durante la descarga. Se comprueba el archivo antes de instalarlo. Rutas y direcciones necesitan Internet.", 13f))
-        val dialog = AlertDialog.Builder(this).setTitle("Regiones del mundo").setView(ScrollView(this).apply { addView(box) }).setPositiveButton("Cerrar", null).create()
+        val status = ui.caption("Cargando catálogo…", 13f); box.addView(status)
+        val rows = ui.column(); box.addView(rows)
+        val progress = ui.caption("", 13f); box.addView(progress)
+        box.addView(ui.textButton("Cancelar descarga") { offlineTask?.cancel() })
+        box.addView(ui.caption("Mantén NavFrame abierto durante la descarga. El archivo se comprueba antes de instalarlo."))
+        val dialog = ui.dialog("Regiones del mundo", box)
         var entries = emptyList<RegionalCatalogEntry>()
         fun render() {
             rows.removeAllViews()
             val search = query.text.toString().trim()
             val filtered = entries.filter { "${it.manifest.name} ${it.country.orEmpty()} ${it.countryCode.orEmpty()} ${it.region.orEmpty()}".contains(search, ignoreCase = true) }
-            status.text = if (entries.isEmpty()) "No hay regiones publicadas" else "${filtered.size} regiones · ${entries.size} en catálogo"
-            filtered.take(100).forEach { item ->
+            status.text = if (entries.isEmpty()) "No hay regiones publicadas" else "${filtered.size} de ${entries.size} regiones"
+            filtered.take(100).forEachIndexed { index, item ->
                 val m = item.manifest
                 val size = "%.1f MiB".format(java.util.Locale.ROOT, item.archive.bytes / 1048576.0)
-                val cameras = item.cameraCount?.let { " · $it cámaras OSM" }.orEmpty()
-                rows.addView(label("${item.country.orEmpty()} · ${m.name} · $size$cameras\nCobertura: ${m.bounds.south}, ${m.bounds.west} a ${m.bounds.north}, ${m.bounds.east} · OSM ${m.osmTimestamp.take(10)}", 13f))
-                rows.addView(button("Instalar ${m.name}") {
-                    if (offlineTask?.isActive == true) { hint.text = "Espera o cancela la instalación actual"; return@button }
+                val cameras = item.cameraCount?.let { " · $it radares OSM" }.orEmpty()
+                if (index > 0) rows.addView(ui.divider())
+                rows.addView(ui.settingRow(m.name, listOf(item.country.orEmpty().ifEmpty { null }, size).filterNotNull().joinToString(" · ") + cameras + " · datos OSM ${m.osmTimestamp.take(10)}", value = "Instalar", description = "Instalar ${m.name}") {
+                    if (offlineTask?.isActive == true) { hint.text = "Espera o cancela la instalación actual"; return@settingRow }
                     offlineTask = scope.launch {
                         try {
                             val installed = regionalDownloads.install(address, item)
@@ -852,7 +1132,7 @@ open class MainActivity : Activity() {
                     }
                 })
             }
-            if (filtered.size > 100) rows.addView(label("Afina la búsqueda para ver más regiones", 13f))
+            if (filtered.size > 100) rows.addView(ui.caption("Afina la búsqueda para ver más regiones", 13f))
         }
         query.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -865,7 +1145,7 @@ open class MainActivity : Activity() {
                 entries = regionalDownloads.fetchCatalog(address).regions.sortedWith(compareBy({ it.country.orEmpty() }, { it.manifest.name }))
                 render()
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { status.text = "Catálogo no disponible. Configura su URL en Ajustes o espera a que el repositorio publique regiones." }
+            catch (_: Exception) { status.text = "Catálogo no disponible. Comprueba tu conexión e inténtalo de nuevo." }
         }
         val observing = scope.launch { regionalManager.progress.collect { p -> progress.text = p?.let { "${it.stage} · ${it.completed / 1048576} / ${(it.total ?: 0) / 1048576} MiB" }.orEmpty() } }
         dialog.setOnDismissListener { loading.cancel(); observing.cancel() }
