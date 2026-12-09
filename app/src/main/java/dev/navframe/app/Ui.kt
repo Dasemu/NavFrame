@@ -38,7 +38,7 @@ class Ui(private val context: Context) {
     /** Dialog with the shared rounded dark surface. The caller decides how to show it. */
     fun dialog(title: String, content: View, closeLabel: String = "Cerrar"): AlertDialog =
         AlertDialog.Builder(context).setTitle(title).setView(scroll(content)).setPositiveButton(closeLabel, null).create().also { dialog ->
-            dialog.setOnShowListener { dialog.window?.setBackgroundDrawable(rounded(SURFACE, 24)) }
+            dialog.window?.setBackgroundDrawable(rounded(SURFACE, 24))
         }
 
     fun sectionHeader(text: String) = TextView(context).apply {
@@ -106,9 +106,11 @@ class Ui(private val context: Context) {
     }
     /** Selectable filter chip. */
     fun chip(title: String, selected: Boolean, onClick: () -> Unit) = TextView(context).apply {
-        text = title; textSize = 14f; gravity = Gravity.CENTER; minHeight = dp(48); setPadding(dp(14), 0, dp(14), 0)
+        text = title; textSize = 14f; gravity = Gravity.CENTER; minHeight = dp(48)
         setTextColor(if (selected) ON_ACCENT else Color.WHITE); isClickable = true; isFocusable = true
+        // Setting a background resets padding to the drawable's insets, so pad afterwards.
         background = InsetDrawables.chip(this@Ui, if (selected) ACCENT_STRONG else CHIP)
+        setPadding(dp(14), 0, dp(14), 0)
         setOnClickListener { onClick() }
     }
     fun input(hint: String) = EditText(context).apply {

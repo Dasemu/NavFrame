@@ -773,15 +773,16 @@ open class MainActivity : Activity() {
         content.addView(ui.sectionHeader("Pantalla de la moto"))
         val zoomLabel = ui.caption("", 13f)
         fun showZoom(message: String = "") { zoomLabel.text = message.ifEmpty { if (current.tftZoomOffset == 0.0) "Automático según velocidad" else "Automático %+.1f".format(java.util.Locale("es", "ES"), current.tftZoomOffset) } }
+        content.addView(column().apply {
+            setPadding(dp(4), dp(8), dp(4), 0)
+            addView(label("Zoom del mapa", 16f))
+            addView(zoomLabel)
+        })
         content.addView(ui.row().apply {
-            minimumHeight = dp(64)
-            addView(column().apply {
-                addView(label("Zoom del mapa", 16f))
-                addView(zoomLabel)
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(ui.secondaryButton("−") { current.adjustTftZoom(-1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("mínimo") }.orEmpty()) }.apply { contentDescription = "Alejar mapa de la moto" }, LinearLayout.LayoutParams(dp(48), dp(48)))
-            addView(ui.secondaryButton("Auto") { current.adjustTftZoom(-(current.tftZoomOffset / TftCameraPolicy.ZOOM_STEP).toInt()); showZoom() }.apply { contentDescription = "Restablecer zoom automático de la moto" }, LinearLayout.LayoutParams(-2, dp(48)).apply { setMargins(dp(6), 0, dp(6), 0) })
-            addView(ui.secondaryButton("+") { current.adjustTftZoom(1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("máximo") }.orEmpty()) }.apply { contentDescription = "Acercar mapa de la moto" }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            setPadding(0, 0, 0, dp(8))
+            addView(ui.secondaryButton("−") { current.adjustTftZoom(-1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("mínimo") }.orEmpty()) }.apply { contentDescription = "Alejar mapa de la moto" }, LinearLayout.LayoutParams(0, dp(48), 1f))
+            addView(ui.secondaryButton("Auto") { current.adjustTftZoom(-(current.tftZoomOffset / TftCameraPolicy.ZOOM_STEP).toInt()); showZoom() }.apply { contentDescription = "Restablecer zoom automático de la moto" }, LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(8), 0, dp(8), 0) })
+            addView(ui.secondaryButton("+") { current.adjustTftZoom(1); showZoom(current.tftZoomInfo.value.takeIf { it.endsWith("máximo") }.orEmpty()) }.apply { contentDescription = "Acercar mapa de la moto" }, LinearLayout.LayoutParams(0, dp(48), 1f))
         })
         showZoom()
         content.addView(ui.divider())
