@@ -1,12 +1,30 @@
 # Repository contribution policy
 
-- Branch new features as `feat/*` and open their PRs against `development`.
-- Branch ordinary fixes as `fix/*` and open their PRs against `development`.
-- Branch urgent production fixes as `hotfix/*` and open their PRs against `main`.
-- Each `feat/*` or `fix/*` PR into `development`, and each `hotfix/*` PR into `main`, increments only the third versionName component: `x.y.(z+1)` relative to its destination.
-- A promotion PR from `development` into `main` increments only the second component: `x.(y+1).z`. Do not reset the third component.
-- Prepare that promotion version with a `release/*` PR into `development` carrying `main`'s `x.(y+1).z`; never push directly to `main` or `development`.
-- Change the first component only when the repository owner explicitly requests it. Follow the owner-applied approval label procedure in `docs/ANDROID_RELEASES.md`.
-- Increase the committed Android versionCode with every PR. Keep versionName changes in the PR for review, alongside the corresponding README version.
-- Read `docs/ANDROID_RELEASES.md` for the workflow and run the version policy tests when changing it.
+## Git workflow
+
+```
+feat/* ─┐
+fix/*  ─┴─► development ──(release PR)──► main
+                            hotfix/* ───► main
+```
+
+- `main` holds released code; `development` is the integration branch and the default branch.
+  Both are protected: no deletion, no force push, no direct commits. Changes land only through
+  PRs with green CI.
+- New work: branch from `development` as `feat/<topic>` or `fix/<topic>` and open the PR against
+  `development`. This also applies to Claude Code worktrees and cloud sessions: never use
+  `claude/*` or other prefixes, and never target `main` from a feature branch.
+- Urgent production fix: branch from `main` as `hotfix/<topic>` and open the PR against `main`.
+  CI merges `main` back into `development` afterwards.
+- Release: PR from `development` to `main`, merged with a merge commit (no squash or rebase).
+- Head branches are deleted automatically after the merge.
+- CI (`.github/workflows/ci.yml`, job `ci`) runs lint, tests and build on every push to every
+  branch and on every PR. It must pass before merging.
+- Versioning is automatic (`.github/workflows/version.yml`), `X.Y.Z` starting at `1.0.0`:
+  a merge into `development` bumps Z; `development` → `main` bumps Y and resets Z; `hotfix/*` →
+  `main` bumps Z. Every bump on `main` is tagged `vX.Y.Z`. X is only bumped by hand, in a PR that
+  edits the files listed in `.github/version-files`. Never change the version otherwise, and leave
+  `version-bot` commits alone.
+- Packages: `.github/workflows/release.yml` builds the signed production APK on every `vX.Y.Z` tag (every merge into `main`) and attaches it (with `SHA256SUMS.txt` and `build-info.json`) to a GitHub release tagged `app-vX.Y.Z-build-N-<sha>`, the format the in-app updater reads.
 - Do not merge PRs on the owner's behalf unless explicitly asked; the owner reviews and merges them.
+- The app's versionName is managed by `version.yml`; do not edit it in PRs. The release APK's versionCode is `1000000 + run number`.
