@@ -43,7 +43,9 @@ class TftService : Service() {
     private var lastGpsElapsed = 0L
     private val mutableRouteInfo = MutableStateFlow("Sin ruta calculada")
     val routeInfo = mutableRouteInfo.asStateFlow()
-    private data class RoutePlan(val route: RouteResult, val origin: GeoPoint, val demo: Boolean, val options: RouteOptions = RouteOptions(), val importedBase: RouteResult? = null)
+    private data class RoutePlan(val route: RouteResult, val origin: GeoPoint, val demo: Boolean, val options: RouteOptions = RouteOptions(), val importedBase: RouteResult? = null,
+        /** Intermediate stops this route passes through, in order; rerouting keeps those not yet reached. */
+        val via: List<GeoPoint> = emptyList())
     private var navigationJob: Job? = null
     private var locationProvider: AndroidLocationProvider? = null
     private var gpsRequested = false
@@ -527,9 +529,11 @@ class TftService : Service() {
         preparedDestinationDirty = true
         mutableRouteInfo.value = "Sin plan preparado · el guiado actual continúa"
     }
-    fun calculateRoute(destination: GeoPoint, demoOrigin: Boolean, endpoint: String, options: RouteOptions = RouteOptions()) {
+    /** [via] are intermediate stops, in order; the route passes through them before [destination]. */
+    fun calculateRoute(destination: GeoPoint, demoOrigin: Boolean, endpoint: String, options: RouteOptions = RouteOptions(), via: List<GeoPoint> = emptyList()) {
         invalidateRoutePlan()
         ValhallaRoutingEngine.validatePoint(destination)
+        via.forEach(ValhallaRoutingEngine::validatePoint)
         ValhallaRoutingEngine.validateEndpoint(endpoint)
         val origin = if (demoOrigin) DemoNavigation.stateAt(0).position else {
             val fix = lastGpsFix
@@ -545,10 +549,11 @@ class TftService : Service() {
         mutableRouteInfo.value = "Calculando ruta · origen ${if (demoOrigin) "DEMO simulado" else "GPS real"}…"
         routeJob = scope.launch {
             try {
-                val result = routingEngineFactory(endpoint.trim()).calculateRoute(origin, destination, options)
+                val engine = routingEngineFactory(endpoint.trim())
+                val result = if (via.isEmpty()) engine.calculateRoute(origin, destination, options) else engine.calculateRouteThrough(listOf(origin) + via + destination, options)
                 ensureActive()
                 if (generation != preparedGeneration) return@launch
-                routePlan = RoutePlan(result, origin, demoOrigin, options)
+                routePlan = RoutePlan(result, origin, demoOrigin, options, via = via)
                 preparedDestinationDirty = false
                 mutableRouteInfo.value = "Vista previa · ${if (demoOrigin) "origen DEMO" else "origen GPS"} · %.1f km · %d min estimados · %d maniobras\nRevisa la ruta en el mapa e inicia el guiado cuando estés listo. DEMO recorre la geometría calculada; GPS permite recálculo por desvío.".format(java.util.Locale.ROOT, result.distanceMeters / 1000.0, (result.durationSeconds + 59) / 60, result.maneuvers.size)
                 if (result.hasUnpaved == true) mutableRouteInfo.value += "\nEl servidor indica tramos sin asfaltar."
@@ -796,6 +801,9 @@ class TftService : Service() {
         }
         if (manual) { reroutePaused = false; rerouteFailures = 0 }
         reroutePolicy.markRequested(now)
+        // Stops already ridden past are dropped; the rest stay in the new route, in order.
+        val destination = plan.route.destination ?: plan.route.geometry.last()
+        val remainingVia = if (plan.via.isEmpty()) emptyList() else remainingStops(plan.route, plan.via, guidance?.progressMeters ?: 0.0, fix.position)
         val epoch = navigationEpoch
         val generation = routeGeneration
         mutableRouteInfo.value = "RECALCULANDO · ruta anterior conservada hasta recibir una nueva"
@@ -804,10 +812,11 @@ class TftService : Service() {
             try {
                 val engine = routingEngineFactory(routingEndpoint())
                 val result = if (rejoin != null) prependApproach(engine.calculateRoute(fix.position, rejoin.geometry.first(), APPROACH_OPTIONS), rejoin)
-                    else engine.calculateRoute(fix.position, plan.route.destination ?: plan.route.geometry.last(), plan.options)
+                    else if (remainingVia.isEmpty()) engine.calculateRoute(fix.position, destination, plan.options)
+                    else engine.calculateRouteThrough(listOf(fix.position) + remainingVia + destination, plan.options)
                 ensureActive()
                 if (epoch != navigationEpoch || generation != routeGeneration || shownRoute !== plan) return@launch
-                val replacement = RoutePlan(result, fix.position, false, plan.options, rejoin)
+                val replacement = RoutePlan(result, fix.position, false, plan.options, rejoin, via = if (rejoin == null) remainingVia else emptyList())
                 // A new base starts where the rider rejoins: the route has been reached.
                 if (rejoin != null && rejoin !== plan.importedBase) { importedProgressMeters = 0.0; approachDone = true }
                 shownRoute = replacement

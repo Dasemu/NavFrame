@@ -23,7 +23,7 @@ import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.geojson.*
 
 /** Phone rendering consumes service state directly; it never supplies a screenshot to the TFT. */
-class PhoneMapView(context: Context, savedState: Bundle?, private val onAttribution: (String) -> Unit = {}, private val onPlaceSelected: (OfflinePlace) -> Unit = {}, private val onError: () -> Unit, private val onViewportChanged: (PlaceViewport) -> Unit = {}) {
+class PhoneMapView(context: Context, savedState: Bundle?, private val onAttribution: (String) -> Unit = {}, private val onPlaceSelected: (OfflinePlace) -> Unit = {}, private val onError: () -> Unit, private val onViewportChanged: (PlaceViewport) -> Unit = {}, private val onLongPress: (GeoPoint) -> Unit = {}) {
     val view: MapView
     private var map: MapLibreMap? = null
     private var source: TileSource? = null
@@ -35,6 +35,8 @@ class PhoneMapView(context: Context, savedState: Bundle?, private val onAttribut
     private var styleGeneration = 0L
     private var reportedCredits = ""
     private var places: List<OfflinePlace> = emptyList()
+    private var stops: List<GeoPoint> = emptyList()
+    private var picked: GeoPoint? = null
     init {
         MapLibre.getInstance(context.applicationContext)
         view = MapView(context)
@@ -55,6 +57,7 @@ class PhoneMapView(context: Context, savedState: Bundle?, private val onAttribut
                     true
                 }
             }
+            current.addOnMapLongClickListener { point -> followed = false; onLongPress(GeoPoint(point.latitude, point.longitude)); true }
             current.addOnCameraMoveListener { reportViewport() }
             current.addOnCameraIdleListener { reportViewport() }
             reportViewport()
@@ -69,15 +72,18 @@ class PhoneMapView(context: Context, savedState: Bundle?, private val onAttribut
         style = null
         val current = map ?: return
         val builder = if (value.uri.startsWith("asset://")) Style.Builder().fromJson(view.context.assets.open(value.uri.removePrefix("asset://")).bufferedReader().use { it.readText() }) else Style.Builder().fromUri(value.uri)
-        builder.withSources(GeoJsonSource("phone-route", empty()), GeoJsonSource("phone-rider", empty()), GeoJsonSource("phone-places", empty(), GeoJsonOptions().withCluster(true).withClusterRadius(36).withClusterMaxZoom(14)))
+        builder.withSources(GeoJsonSource("phone-route", empty()), GeoJsonSource("phone-rider", empty()), GeoJsonSource("phone-stops", empty()), GeoJsonSource("phone-pick", empty()), GeoJsonSource("phone-places", empty(), GeoJsonOptions().withCluster(true).withClusterRadius(36).withClusterMaxZoom(14)))
             .withLayers(LineLayer("phone-route-casing", "phone-route").withProperties(lineColor("#071017"), lineWidth(11f)),
                 LineLayer("phone-route-line", "phone-route").withProperties(lineColor("#50e3c2"), lineWidth(6f)),
                 CircleLayer("phone-places-clusters", "phone-places").withFilter(Expr.has("point_count")).withProperties(circleRadius(15f), circleColor("#ffcf56"), circleStrokeColor("#071017"), circleStrokeWidth(2f)),
                 SymbolLayer("phone-places-count", "phone-places").withFilter(Expr.has("point_count")).withProperties(textField(Expr.toString(Expr.get("point_count"))), textFont(arrayOf("Noto Sans Regular")), textSize(11f), textColor("#071017"), textAllowOverlap(true)),
                 CircleLayer("phone-places-single", "phone-places").withFilter(Expr.not(Expr.has("point_count"))).withProperties(circleRadius(7f), circleColor(Expr.match(Expr.get("category"), Expr.literal("FUEL"), Expr.literal("#ffcf56"), Expr.literal("WORKSHOP"), Expr.literal("#ff8a65"), Expr.literal("FOOD"), Expr.literal("#81c784"), Expr.literal("LODGING"), Expr.literal("#90caf9"), Expr.literal("SHOPPING"), Expr.literal("#ce93d8"), Expr.literal("#ffcf56"))), circleStrokeColor("#071017"), circleStrokeWidth(2f)),
+                CircleLayer("phone-stops-circle", "phone-stops").withProperties(circleRadius(11f), circleColor("#ff9800"), circleStrokeColor("#071017"), circleStrokeWidth(2f)),
+                SymbolLayer("phone-stops-number", "phone-stops").withProperties(textField(Expr.get("n")), textFont(arrayOf("Noto Sans Regular")), textSize(12f), textColor("#071017"), textAllowOverlap(true)),
+                CircleLayer("phone-pick-circle", "phone-pick").withProperties(circleRadius(9f), circleColor("#e53935"), circleStrokeColor("#ffffff"), circleStrokeWidth(3f)),
                 CircleLayer("phone-rider-circle", "phone-rider").withProperties(circleRadius(9f), circleColor("#ffffff"), circleStrokeColor("#50e3c2"), circleStrokeWidth(4f)))
         current.setStyle(builder) { loaded ->
-            if (!destroyed && source == value && generation == styleGeneration) { style = loaded; renderedAt = 0; applyPlaces(); updateAttribution(); update(state, true) }
+            if (!destroyed && source == value && generation == styleGeneration) { style = loaded; renderedAt = 0; applyPlaces(); applyMarkers(); updateAttribution(); update(state, true) }
         }
     }
     fun update(value: NavigationState, force: Boolean = false) {
@@ -121,6 +127,16 @@ class PhoneMapView(context: Context, savedState: Bundle?, private val onAttribut
     private fun applyPlaces() {
         val features = places.map { place -> Feature.fromGeometry(Point.fromLngLat(place.position.longitude, place.position.latitude)).apply { addStringProperty("place_id", place.id); addStringProperty("category", place.category.name) } }
         style?.getSourceAs<GeoJsonSource>("phone-places")?.setGeoJson(FeatureCollection.fromFeatures(features))
+    }
+    /** Numbered markers for the route's intermediate stops, in order. */
+    fun setStops(value: List<GeoPoint>) { stops = value.toList(); applyMarkers() }
+    /** Marker for a long-pressed point awaiting a decision; null removes it. */
+    fun showPick(point: GeoPoint?) { picked = point; applyMarkers() }
+    private fun applyMarkers() {
+        val loaded = style ?: return
+        fun point(value: GeoPoint) = Point.fromLngLat(value.longitude, value.latitude)
+        loaded.getSourceAs<GeoJsonSource>("phone-stops")?.setGeoJson(FeatureCollection.fromFeatures(stops.mapIndexed { i, stop -> Feature.fromGeometry(point(stop)).apply { addStringProperty("n", (i + 1).toString()) } }))
+        loaded.getSourceAs<GeoJsonSource>("phone-pick")?.setGeoJson(picked?.let { FeatureCollection.fromFeatures(arrayOf(Feature.fromGeometry(point(it)))) } ?: empty())
     }
     fun recenter() { followed = true; update(state, true) }
     fun onStart() = view.onStart()

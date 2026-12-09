@@ -29,6 +29,8 @@ val RouteResult.hasEta: Boolean get() = !imported || durationSeconds > 0
 class RouteGuidanceTracker(private val route: RouteResult, private val config: GuidanceConfig = GuidanceConfig()) {
     private val line = RouteLine(route)
     private var progress = 0.0
+    /** Metres reached along the route; frozen while off route. */
+    val progressMeters: Double get() = progress
     private var acquired = false
     private var lastPoint: GeoPoint? = null
     private var lastNow: Long? = null
