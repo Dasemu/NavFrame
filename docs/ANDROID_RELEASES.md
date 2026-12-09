@@ -43,6 +43,14 @@ Each push is a separate run, including rapid successive pushes; older builds are
 
 An older build finishing late does not replace the current main build as `latest`. Rerunning a run can finish its own draft release, but preserves an already published release and its assets. Offline-region release/catalog workflows are separate.
 
+## In-app updates
+
+Release builds check GitHub Releases for a newer app build when the phone UI is visible, at most every 6 hours, and never while guidance is active. The **☰ → Buscar actualizaciones** menu entry checks on demand. Debug builds never check automatically: their signature cannot update a release install.
+
+The check (`AppUpdater.kt`) reads `https://api.github.com/repos/Dasemu/NavFrame/releases` unauthenticated, ignores offline-data, draft and pre-release entries, and picks the `app-v…-build-N-…` release with the highest build number that carries an APK, `build-info.json` and `SHA256SUMS.txt`. It offers the update when `build-info.json`'s `versionCode` is above the installed one. **Más tarde** postpones that version for 24 hours.
+
+**Actualizar** downloads the APK into the app cache and requires its SHA-256 to match `SHA256SUMS.txt`. It then hands the APK to Android's `PackageInstaller`, which asks the rider to confirm. The first time, Android asks to allow NavFrame to install apps (`REQUEST_INSTALL_PACKAGES`). Android itself rejects an APK signed with a different key. Keep the asset names and `build-info.json` fields produced by `android.yml` stable, or update the checker with them.
+
 ## Production signing secrets
 
 Create these repository Actions secrets under **Settings → Secrets and variables → Actions**:
