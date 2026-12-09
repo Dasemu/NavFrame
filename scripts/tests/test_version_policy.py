@@ -35,6 +35,19 @@ class VersionPolicyTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate('main', 'development', (0, 13, 6), (0, 13, 7), 22, 23)
 
+    def test_release_branch_prepares_promotion_from_main(self):
+        validate('development', 'release/0.16.6', (0, 15, 9), (0, 16, 6), 29, 30, main=(0, 15, 6))
+        for new, code, main, major in [((0, 15, 10), 30, (0, 15, 6), False),
+                                       ((0, 16, 9), 30, (0, 15, 6), False),
+                                       ((0, 16, 6), 29, (0, 15, 6), False),
+                                       ((0, 16, 6), 30, None, False),
+                                       ((1, 15, 9), 30, (0, 15, 6), True)]:
+            with self.subTest(new=new, code=code, main=main, major=major):
+                with self.assertRaises(ValueError):
+                    validate('development', 'release/0.16.6', (0, 15, 9), new, 29, code, major, main)
+        with self.assertRaises(ValueError):
+            validate('main', 'release/0.16.6', (0, 15, 6), (0, 16, 6), 26, 30, main=(0, 15, 6))
+
     def test_apply_version_rewrites_gradle_and_readme(self):
         gradle = '    defaultConfig {\n        versionName = "0.13.7"\n        versionCode = 23\n    }\n'
         readme = 'The current checkout is version 0.13.7. The 0.13 series adds voices.\n'

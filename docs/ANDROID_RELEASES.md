@@ -10,6 +10,7 @@ Commit the version change in the PR itself. `PR branch and version policy` check
 | --- | --- | --- |
 | `feat/*` | `development` | `x.y.(z+1)` |
 | `fix/*` | `development` | `x.y.(z+1)` |
+| `release/*` | `development` | `main`'s `x.(y+1).z` |
 | `hotfix/*` | `main` | `x.y.(z+1)` |
 | `development` | `main` | `x.(y+1).z` |
 
@@ -26,7 +27,15 @@ git fetch origin main development
 python3 scripts/check_version_policy.py --write --base-ref origin/DESTINATION --base-branch DESTINATION --head-branch SOURCE
 ```
 
-For a promotion, that is `--base-ref origin/main --base-branch main --head-branch development`, committed on `development` before the promotion PR is merged. A failed check prints the same command with the values filled in. Rerun it whenever the destination moves (for example after another hotfix lands on `main`).
+For a promotion, prepare the version through a `release/*` PR into `development`, so protected branches never need a direct push:
+
+```sh
+git fetch origin main development
+git switch -c release/X.Y.Z origin/development
+python3 scripts/check_version_policy.py --write --base-ref origin/development --base-branch development --head-branch release/X.Y.Z --main-ref origin/main
+```
+
+The `release/*` PR must carry exactly `main`'s next minor version (`x.(y+1).z` of `main`) and a higher versionCode than `development`. Merge it, then open the `development` → `main` promotion PR right away: a feature merged in between bumps the patch again and the promotion check fails until another `release/*` PR resets it. A failed check prints the same command with the values filled in. Rerun it whenever the destination moves (for example after another hotfix lands on `main`).
 
 CI validates the committed bump rather than pushing version commits with privileged tokens. This keeps the exact app version reviewable in the PR and works for fork contributions as well.
 
