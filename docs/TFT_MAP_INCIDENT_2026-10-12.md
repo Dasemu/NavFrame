@@ -27,7 +27,7 @@ A snapshot timeout, graphics-context failure, or native resource problem can aff
 
 ## Capture evidence before restarting
 
-While stationary, open **Menu → Information and licenses → TFT map diagnosis → Share** (Spanish UI: **☰ → Información y licencias → Diagnóstico del mapa TFT → Compartir**). Save the complete report before stopping the service or restarting the app. It includes the active source, failure code, stage, duration, attempts, and last failure without coordinates or URLs. The last failure is retained in service memory even after recovery, but is lost when that service instance is destroyed; it is not a persistent incident history.
+While stationary, open **Menu → Settings → Advanced → TFT map diagnosis → Share** (Spanish UI: **☰ → Ajustes → Avanzado → Diagnóstico del mapa TFT → Compartir**). Save the complete report before stopping the service or restarting the app. It includes the active source, failure code, stage, duration, attempts, and last failure without coordinates or URLs. The last failure is retained in service memory even after recovery, but is lost when that service instance is destroyed; it is not a persistent incident history.
 
 For a stationary reproduction with an attached development device, collect logcat locally and inspect `MAP_UNAVAILABLE`, `TFT_MAP_NETWORK`, `GPS_FAILED`, and MapLibre/EGL output. A full logcat may include private information; review and redact it before sharing.
 
