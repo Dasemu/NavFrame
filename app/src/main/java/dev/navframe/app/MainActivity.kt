@@ -78,6 +78,12 @@ open class MainActivity : Activity() {
     private val visibleProfiles = listOf(RouteProfile.FASTEST, RouteProfile.AVOID_MOTORWAYS, RouteProfile.AVOID_UNPAVED)
     private var destination: GeoPoint? = null
     private var destinationName = ""
+    /** Intermediate stops of the route being planned; in memory only, like the destination. */
+    private var stops = RouteStops()
+    /** Destination kept aside while the rider searches for a stop (typing clears the destination). */
+    private var stopSearchReturn: Pair<GeoPoint, String>? = null
+    private var stopsBox: LinearLayout? = null
+    private var pickDialog: AlertDialog? = null
     private enum class Action { POSITION, CALCULATE, ROUTE, PREVIEW, CONNECT, CHANGE_CONNECT, IMPORT_ROUTE }
     private var pendingAction: Action? = null
     private val permissionsPreferences by lazy { getSharedPreferences("permissions", MODE_PRIVATE) }
@@ -156,8 +162,8 @@ open class MainActivity : Activity() {
         guidance = label("", 20f); progress = label("", 14f); routeInfo = label("", 14f)
         permissionInfo = label("", 12f)
         origin = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Desde mi ubicación", "Simulación (sin GPS)")) }
-        profileButton = button(profileLabel()) { chooseProfile() }
-        stopButton = button("Detener ruta") { positionWait?.cancel(); service?.stopRoute(); routeDialog?.dismiss(); hint.text = ""; stopButton.visibility = View.GONE }.apply { visibility = View.GONE; setTextColor(Color.WHITE); background = rounded(0xEEA83939.toInt(), 18) }
+        profileButton = ui.secondaryButton(profileLabel()) { chooseProfile() }
+        stopButton = button("Detener ruta") { positionWait?.cancel(); clearStops(); service?.stopRoute(); routeDialog?.dismiss(); hint.text = ""; stopButton.visibility = View.GONE }.apply { visibility = View.GONE; setTextColor(Color.WHITE); background = rounded(0xEEA83939.toInt(), 18) }
         root.addView(stopButton, FrameLayout.LayoutParams(-1, dp(56), android.view.Gravity.BOTTOM).apply { setMargins(dp(16), 0, dp(16), dp(28)) })
         root.addView(button("◎") { withPermissions(Action.POSITION) }.apply { contentDescription = "Centrar en mi posición y seguir el mapa"; background = rounded(0xFF50D5B6.toInt(), 28); setTextColor(0xFF0D191C.toInt()); elevation = dp(8).toFloat() }, FrameLayout.LayoutParams(dp(56), dp(56), android.view.Gravity.BOTTOM or android.view.Gravity.END).apply { setMargins(0, 0, dp(16), dp(104)) })
         positionNotice = label("", 13f).apply {
@@ -200,7 +206,8 @@ open class MainActivity : Activity() {
         onAttribution = { if (::credits.isInitialized) credits.text = compactAttribution(it) },
         onPlaceSelected = { chooseDestination(it.position, it.name, "© OpenStreetMap contributors") },
         onError = { hint.text = "Mapa no disponible · revisa Internet o el paquete offline" },
-        onViewportChanged = { viewportPlaces.refresh(it) })
+        onViewportChanged = { viewportPlaces.refresh(it) },
+        onLongPress = { showMapPointSheet(it) }).also { it.setStops(stops.positions) }
     protected open fun hasReliablePosition(): Boolean = service?.hasFreshGpsFix() == true
     protected open fun recenterPhoneMap() { phoneMap?.recenter() }
 
@@ -208,7 +215,7 @@ open class MainActivity : Activity() {
     override fun onResume() { super.onResume(); uiResumed = true; phoneMap?.onResume(); refreshPermissions(); tryAutoConnect(); startUpdateChecks() }
     override fun onPause() { uiResumed = false; updateChecks?.cancel(); updateChecks = null; phoneMap?.onPause(); super.onPause() }
     override fun onStop() { uiStarted = false; hidePositionNotice(); placesDialog?.dismiss(); placesJob?.cancel(); placesGeneration++; viewportPlaces.cancel(); service?.setPhoneVisible(false); cancelSearch(); positionWait?.cancel(); observers?.cancel(); if (bound) unbindService(connection); bound = false; service = null; phoneMap?.onStop(); super.onStop() }
-    override fun onDestroy() { hidePositionNotice(); routeDialog?.dismiss(); updateDialog?.dismiss(); viewportPlaces.cancel(); scope.cancel(); phoneMap?.onDestroy(); phoneMap = null; super.onDestroy() }
+    override fun onDestroy() { hidePositionNotice(); routeDialog?.dismiss(); pickDialog?.dismiss(); updateDialog?.dismiss(); viewportPlaces.cancel(); scope.cancel(); phoneMap?.onDestroy(); phoneMap = null; super.onDestroy() }
     override fun onLowMemory() { super.onLowMemory(); phoneMap?.onLowMemory() }
     override fun onSaveInstanceState(outState: Bundle) { val map = Bundle(); phoneMap?.onSaveInstanceState(map); outState.putBundle("phone_map", map); pendingAction?.let { outState.putString("pending_action", it.name) }; super.onSaveInstanceState(outState) }
     private var radarBanner: TextView? = null
@@ -307,6 +314,7 @@ open class MainActivity : Activity() {
             launch { current.navigationState.collect { state ->
                 phoneMap?.update(state)
                 stopButton.visibility = if (current.hasActiveGuidance()) View.VISIBLE else View.GONE
+                if (state.navigationStatus == NavigationStatus.ARRIVED && !stops.isEmpty) clearStops()
                 if (startRequested && current.hasActiveGuidance()) { routeDialog?.dismiss(); startRequested = false }
 
                 val demo = current.navigationMode.value == NavigationMode.MAP_DEMO || current.navigationMode.value == NavigationMode.DEMO
@@ -425,15 +433,15 @@ open class MainActivity : Activity() {
         val target = destination ?: run { hint.text = "Elige primero un resultado de búsqueda"; return }
         val current = service ?: return
         startButton?.isEnabled = false
-        if (origin.selectedItemPosition == 1) { current.calculateRoute(target, true, current.routingEndpoint(), routeOptions); return }
-        if (current.hasFreshGpsFix()) { current.calculateRoute(target, false, current.routingEndpoint(), routeOptions); return }
+        if (origin.selectedItemPosition == 1) { current.calculateRoute(target, true, current.routingEndpoint(), routeOptions, stops.positions); return }
+        if (current.hasFreshGpsFix()) { current.calculateRoute(target, false, current.routingEndpoint(), routeOptions, stops.positions); return }
         current.setPhoneVisible(true); hint.text = "Esperando una posición GPS reciente…"; routeInfo.text = "Esperando una posición GPS reciente…"; routeLoading?.visibility = View.VISIBLE
         positionWait?.cancel()
         positionWait = scope.launch {
             try {
                 withTimeout(20_000) { current.gpsReady.first { it && current.hasFreshGpsFix() } }
                 ensureActive()
-                current.calculateRoute(target, false, current.routingEndpoint(), routeOptions)
+                current.calculateRoute(target, false, current.routingEndpoint(), routeOptions, stops.positions)
             } catch (cancelled: CancellationException) { currentCoroutineContext().ensureActive(); hint.text = "Sin GPS · activa ubicación y prueba de nuevo"; routeInfo.text = hint.text; routeLoading?.visibility = View.GONE; retryRouteButton?.visibility = View.VISIBLE }
         }
     }
@@ -549,9 +557,7 @@ open class MainActivity : Activity() {
                 ensureActive(); if (generation != searchGeneration) return@launch
                 hint.text = if (found.isEmpty()) "Sin resultados · añade ciudad o dirección" else "Elige un destino · © OpenStreetMap contributors"
                 resultScroll.visibility = if (found.isEmpty()) View.GONE else View.VISIBLE
-                found.forEach { result -> results.addView(button("${result.name}\n${result.sourceLabel}") {
-                    chooseDestination(result.position, result.name, result.attribution)
-                }.apply { maxLines = 3 }) }
+                found.forEach { result -> results.addView(resultRow(result.name, result.position, result.sourceLabel, result.attribution)) }
             } catch (cancelled: CancellationException) { currentCoroutineContext().ensureActive(); hint.text = "Búsqueda sin respuesta · vuelve a pulsar Buscar" }
             catch (error: Exception) { if (generation == searchGeneration) hint.text = if (error is java.io.IOException && error.message?.startsWith("Proveedor") == true) error.message else "No se pudo buscar · revisa consulta, Internet y proveedor" }
         }
@@ -565,7 +571,7 @@ open class MainActivity : Activity() {
             val found = try { unifiedSearch.searchOffline(searchCenter(), query).take(20) } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { emptyList() }
             ensureActive(); if (generation != searchGeneration) return@launch
             results.removeAllViews(); resultScroll.visibility = if (found.isEmpty()) View.GONE else View.VISIBLE
-            found.forEach { result -> results.addView(button("${result.name}\n${result.sourceLabel}") { chooseDestination(result.position, result.name, result.attribution) }) }
+            found.forEach { result -> results.addView(resultRow(result.name, result.position, result.sourceLabel, result.attribution)) }
         }
     }
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus && uiResumed) tryAutoConnect() }
@@ -607,11 +613,82 @@ open class MainActivity : Activity() {
         updatingDestination = true
         try { searchQuery.setText(name.take(200)) } finally { updatingDestination = false }
         startRequested = false
-        current.selectSearchDestination(); startButton?.isEnabled = false; destination = point; destinationName = name
+        current.selectSearchDestination(); startButton?.isEnabled = false; destination = point; destinationName = name; stopSearchReturn = null
         hint.text = "Destino: $name · $attribution"
         results.removeAllViews(); resultScroll.visibility = View.GONE
         showRouteSheet()
         withPermissions(Action.CALCULATE)
+    }
+    /** Search result with a main action (destination) and a compact "+" to add it as an intermediate stop. */
+    private fun resultRow(name: String, position: GeoPoint, source: String, attribution: String) = row().apply {
+        addView(ui.listRow(name, source) { chooseDestination(position, name, attribution) }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(ui.secondaryButton("+") { addStop(position, name) }.apply { contentDescription = "Añadir como parada" }, LinearLayout.LayoutParams(dp(48), dp(48)))
+    }
+    /** Compact sheet for a long-pressed map point: go there or, with a route in progress, add it as a stop. */
+    private fun showMapPointSheet(point: GeoPoint) {
+        pickDialog?.dismiss()
+        phoneMap?.showPick(point)
+        var name = mapPointName(point)
+        val title = label(name, 18f)
+        val box = column().apply { setPadding(dp(16), dp(10), dp(16), dp(12)); addView(title) }
+        box.addView(ui.primaryButton("Ir aquí") { pickDialog?.dismiss(); chooseDestination(point, name, "Punto elegido en el mapa") }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        if (destination != null || !stops.isEmpty || stopSearchReturn != null) box.addView(ui.secondaryButton("Añadir parada") { pickDialog?.dismiss(); addStop(point, name) }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val dialog = AlertDialog.Builder(this).setView(box).setNegativeButton("Cancelar", null).create()
+        dialog.setOnDismissListener { phoneMap?.showPick(null) }
+        pickDialog = dialog; dialog.show()
+        dialog.window?.apply { setBackgroundDrawable(rounded(0xFF17212D.toInt(), 24)); setGravity(android.view.Gravity.BOTTOM); setLayout(-1, -2) }
+        // A nearby offline place gives a better name; no network lookup is made.
+        scope.launch {
+            val near = try { placeRepository.search(point, limit = 1).firstOrNull()?.takeIf { (it.distanceMeters ?: Double.MAX_VALUE) <= MAP_POINT_PLACE_RADIUS_METERS } }
+                catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+            if (near != null && dialog.isShowing) { name = near.name; title.text = name }
+        }
+    }
+    private fun addStop(point: GeoPoint, name: String) {
+        val before = stops
+        stops = stops.add(RouteStop(name.take(80), point))
+        results.removeAllViews(); resultScroll.visibility = View.GONE
+        if (stops === before) { hint.text = "Parada no añadida · máximo $MAX_INTERMEDIATE_STOPS paradas y no repetidas"; return }
+        stopSearchReturn?.let { if (destination == null) { destination = it.first; destinationName = it.second } }
+        stopSearchReturn = null
+        if (destination == null) { phoneMap?.setStops(stops.positions); hint.text = "Parada ${stops.items.size}: $name · elige el destino final"; return }
+        hint.text = "Parada ${stops.items.size}: $name"
+        stopsChanged()
+    }
+    private fun clearStops() { stops = RouteStops(); stopSearchReturn = null; phoneMap?.setStops(emptyList()) }
+    /** Any change to the stop list invalidates the prepared route and calculates a new one. */
+    private fun stopsChanged() {
+        phoneMap?.setStops(stops.positions)
+        startButton?.isEnabled = false
+        service?.invalidateRoutePlan()
+        if (destination == null) return
+        if (routeDialog?.isShowing == true) renderStops() else showRouteSheet()
+        withPermissions(Action.CALCULATE)
+    }
+    private fun stopsSection(): View = column().also { stopsBox = it; renderStops() }
+    private fun renderStops() {
+        val box = stopsBox ?: return
+        box.removeAllViews()
+        if (!stops.isEmpty) box.addView(ui.sectionHeader("Paradas"))
+        stops.items.forEachIndexed { index, stop ->
+            fun small(text: String, description: String, enabled: Boolean, action: () -> Unit) = ui.textButton(text, action).apply { contentDescription = description; isEnabled = enabled; minWidth = dp(44); minimumWidth = dp(44); setPadding(dp(4), 0, dp(4), 0); alpha = if (enabled) 1f else 0.35f }
+            val line = row().apply { gravity = android.view.Gravity.CENTER_VERTICAL }
+            line.addView(label("${index + 1}. ${stop.name}", 14f).apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
+            line.addView(small("▲", "Subir parada ${index + 1}", index > 0) { stops = stops.move(index, -1); stopsChanged() })
+            line.addView(small("▼", "Bajar parada ${index + 1}", index < stops.items.lastIndex) { stops = stops.move(index, 1); stopsChanged() })
+            line.addView(small("✕", "Quitar parada ${index + 1}", true) { stops = stops.remove(index); stopsChanged() })
+            box.addView(line)
+        }
+        box.addView(ui.textButton("+ Añadir parada") { beginStopSearch() })
+    }
+    /** Closes the sheet so the rider can search (+ on a result), long-press the map or pick a place. */
+    private fun beginStopSearch() {
+        stopSearchReturn = destination?.let { it to destinationName }
+        routeDialog?.dismiss()
+        updatingDestination = true
+        try { searchQuery.setText("") } finally { updatingDestination = false }
+        searchQuery.requestFocus()
+        hint.text = "Busca la parada y pulsa + junto al resultado, o mantén pulsado en el mapa"
     }
     private fun compactAttribution(value: String): String = value.replace(" contributors", "").replace("Fuente online predeterminada incluida: ", "").take(150)
     private fun showRouteSheet() {
@@ -621,8 +698,10 @@ open class MainActivity : Activity() {
         (routeInfo.parent as? android.view.ViewGroup)?.removeView(routeInfo)
         val box = column().apply { setPadding(dp(16), dp(8), dp(16), dp(12)) }
         box.addView(label(destinationName, 22f))
-        box.addView(label("Perfil de ruta", 14f)); box.addView(profileButton)
-        box.addView(label("Origen", 14f)); box.addView(origin)
+        box.addView(stopsSection())
+        box.addView(ui.sectionHeader("Perfil de ruta")); box.addView(profileButton)
+        // Simulated origins are a developer tool; release builds always route from the GPS position.
+        if (BuildConfig.DEBUG) { box.addView(ui.sectionHeader("Origen")); box.addView(origin) }
         var previousOrigin = origin.selectedItemPosition
         origin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
@@ -633,8 +712,8 @@ open class MainActivity : Activity() {
         }
         routeLoading = ProgressBar(this).apply { visibility = View.GONE; contentDescription = "Calculando ruta" }; box.addView(routeLoading)
         box.addView(routeInfo)
-        retryRouteButton = button("Reintentar cálculo") { withPermissions(Action.CALCULATE) }.apply { visibility = View.GONE }; box.addView(retryRouteButton)
-        startButton = button("Iniciar") { withPermissions(Action.ROUTE) }.apply { background = rounded(0xFF50D5B6.toInt(), 16); setTextColor(0xFF0D191C.toInt()); isEnabled = service?.hasPreparedRoute() == true }; box.addView(startButton)
+        retryRouteButton = ui.secondaryButton("Reintentar cálculo") { withPermissions(Action.CALCULATE) }.apply { visibility = View.GONE }; box.addView(retryRouteButton)
+        startButton = ui.primaryButton("Iniciar") { withPermissions(Action.ROUTE) }.apply { isEnabled = service?.hasPreparedRoute() == true }; box.addView(startButton, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         val dialog = AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(box) }).setNegativeButton("Cerrar", null).create()
         routeDialog = dialog; dialog.show()
         dialog.window?.apply { setBackgroundDrawable(rounded(0xFF17212D.toInt(), 24)); setGravity(android.view.Gravity.BOTTOM); setLayout(-1, -2); setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) }
@@ -722,7 +801,7 @@ open class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle(place.name).setView(ui.scroll(box)).setPositiveButton("Elegir destino") { _, _ ->
             placesDialog?.dismiss()
             chooseDestination(place.position, place.name, "© OpenStreetMap contributors")
-        }.setNegativeButton("Cerrar", null).create().also { d -> d.setOnShowListener { d.window?.setBackgroundDrawable(ui.rounded(Ui.SURFACE, 24)) } }.show()
+        }.setNeutralButton("Añadir parada") { _, _ -> placesDialog?.dismiss(); addStop(place.position, place.name) }.setNegativeButton("Cerrar", null).create().also { d -> d.window?.setBackgroundDrawable(ui.rounded(Ui.SURFACE, 24)) }.show()
     }
     private fun chooseMotorcycle() {
         try {

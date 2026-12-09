@@ -54,6 +54,23 @@ class UiPreviewTest {
             save("phone-servers.png")
         } finally { activityController.destroy(); serviceController.destroy() }
     }
+    @Test fun routeSheetListsStopsAndMapPointSheetOffersActions() {
+        val activityController = Robolectric.buildActivity(PhoneWithoutGpu::class.java).create()
+        val activity = activityController.get()
+        fun field(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
+        try {
+            field("destination").set(activity, GeoPoint(43.53, -5.66)); field("destinationName").set(activity, "Playa de San Lorenzo, Gijón")
+            field("stops").set(activity, RouteStops().add(RouteStop("Gasolinera Avilés", GeoPoint(43.55, -5.92))).add(RouteStop("Mirador del Fitu", GeoPoint(43.43, -5.21))))
+            (field("routeInfo").get(activity) as TextView).text = "Vista previa · 84 km · 1 h 12 min · 2 paradas"
+            MainActivity::class.java.getDeclaredMethod("showRouteSheet").apply { isAccessible = true }.invoke(activity)
+            val sheet = texts(ShadowAlertDialog.getLatestAlertDialog().window!!.decorView)
+            save("phone-route-stops.png")
+            assertTrue("PARADAS" in sheet)
+            assertTrue(sheet.any { it.contains("Mirador del Fitu") })
+            MainActivity::class.java.getDeclaredMethod("showMapPointSheet", GeoPoint::class.java).apply { isAccessible = true }.invoke(activity, GeoPoint(43.36, -5.85))
+            save("phone-map-point.png")
+        } finally { activityController.destroy() }
+    }
     @Test fun placesAreListRowsNotButtons() {
         val activityController = Robolectric.buildActivity(PhoneWithoutGpu::class.java).create()
         val activity = activityController.get()

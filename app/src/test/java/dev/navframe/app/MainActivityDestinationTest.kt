@@ -174,4 +174,69 @@ class MainActivityDestinationTest {
         } finally { activityController.destroy(); serviceController.destroy() }
     }
 
+
+    @Test fun stopsCanBeAddedReorderedRemovedAndAreRoutedThroughInOrder() {
+        val activityController = Robolectric.buildActivity(PhoneWithoutGpu::class.java).create()
+        val serviceController = Robolectric.buildService(TftService::class.java).create()
+        val activity = activityController.get()
+        val service = serviceController.get()
+        val origin = DemoNavigation.stateAt(0).position
+        val destination = GeoPoint(43.40, -5.80)
+        val first = GeoPoint(43.37, -5.84)
+        val second = GeoPoint(43.38, -5.82)
+        val requests = mutableListOf<List<GeoPoint>>()
+        service.routingEngineFactory = { object : RoutingEngine {
+            override suspend fun calculateRoute(origin: GeoPoint, destination: GeoPoint, options: RouteOptions): RouteResult {
+                requests += listOf(origin, destination)
+                return RouteResult(listOf(origin, destination), emptyList(), 1000, 100, destination = destination)
+            }
+            override suspend fun recalculateRoute(origin: GeoPoint, previousRoute: RouteResult, options: RouteOptions) = error("Unexpected")
+            override suspend fun calculateRouteThrough(stops: List<GeoPoint>, options: RouteOptions): RouteResult {
+                requests += stops
+                return RouteResult(stops, emptyList(), 1000, 100, destination = stops.last())
+            }
+        } }
+        service.mapRenderOverride = { _, _ -> TftFrame(encodedBytes = byteArrayOf(1), timestampMs = 0) }
+        fun field(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
+        fun children(view: View): List<View> = listOf(view) + if (view is ViewGroup) (0 until view.childCount).flatMap { children(view.getChildAt(it)) } else emptyList()
+        fun sheet() = children(org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().window!!.decorView)
+        fun click(description: String) = sheet().first { it.contentDescription == description || (it is Button && it.text == description) }.performClick()
+        fun addStop(point: GeoPoint, name: String) = MainActivity::class.java.getDeclaredMethod("addStop", GeoPoint::class.java, String::class.java).apply { isAccessible = true }.invoke(activity, point, name)
+        fun tick() = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+        try {
+            field("service").set(activity, service)
+            MainActivity::class.java.getDeclaredMethod("observeService").apply { isAccessible = true }.invoke(activity)
+            (field("origin").get(activity) as Spinner).setSelection(1)
+            field("destination").set(activity, destination); field("destinationName").set(activity, "Meta")
+            addStop(first, "Primera"); tick()
+            assertEquals(listOf(listOf(origin, first, destination)), requests)
+            addStop(second, "Segunda"); tick()
+            assertEquals(listOf(origin, first, second, destination), requests.last())
+            click("Subir parada 2"); tick()
+            assertEquals(listOf(origin, second, first, destination), requests.last())
+            click("Quitar parada 1"); tick()
+            assertEquals(listOf(origin, first, destination), requests.last())
+            click("Quitar parada 1"); tick()
+            assertEquals(listOf(origin, destination), requests.last())
+        } finally { activityController.destroy(); serviceController.destroy() }
+    }
+    @Test fun longPressSheetOffersDestinationAndOnlyOffersStopWhenRouteExists() {
+        val controller = Robolectric.buildActivity(PhoneWithoutGpu::class.java).create()
+        val activity = controller.get()
+        fun field(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
+        fun children(view: View): List<View> = listOf(view) + if (view is ViewGroup) (0 until view.childCount).flatMap { children(view.getChildAt(it)) } else emptyList()
+        fun labels() = children(org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().window!!.decorView).filterIsInstance<Button>().map { it.text.toString() }
+        val sheet = MainActivity::class.java.getDeclaredMethod("showMapPointSheet", GeoPoint::class.java).apply { isAccessible = true }
+        try {
+            sheet.invoke(activity, GeoPoint(43.36, -5.85))
+            assertTrue(labels().contains("Ir aquí"))
+            assertFalse(labels().contains("Añadir parada"))
+            field("destination").set(activity, GeoPoint(43.4, -5.8))
+            sheet.invoke(activity, GeoPoint(43.36, -5.85))
+            assertTrue(labels().containsAll(listOf("Ir aquí", "Añadir parada")))
+        } finally { controller.destroy() }
+    }
+    @Test fun mapPointNamesUseSpainFormat() {
+        assertEquals("Punto en el mapa (43,36000; -5,85000)", mapPointName(GeoPoint(43.36, -5.85)))
+    }
 }
