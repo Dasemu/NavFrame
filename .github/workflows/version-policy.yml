@@ -50,9 +50,11 @@ jobs:
         run: |
           set -euo pipefail
           # Public read-only fetch; checkout credentials are not persisted.
-          git fetch --no-tags origin "$BASE_SHA" "refs/pull/$PR_NUMBER/head"
+          git fetch --no-tags origin "$BASE_SHA" "refs/pull/$PR_NUMBER/head" "+refs/heads/main:refs/remotes/origin/main"
           args=()
           if [[ "$MAJOR_APPROVED" == true ]]; then args+=(--major-approved); fi
+          # release/* -> development takes main's next minor version.
+          if [[ "$HEAD_BRANCH" == release/* ]]; then args+=(--main-ref origin/main); fi
           python3 scripts/check_version_policy.py \
             --base-ref "$BASE_SHA" --head-ref "$HEAD_SHA" \
             --base-branch "$BASE_BRANCH" --head-branch "$HEAD_BRANCH" "${args[@]}"
