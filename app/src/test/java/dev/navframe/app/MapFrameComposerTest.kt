@@ -46,10 +46,12 @@ class MapFrameComposerTest {
             val decoded = decode(MapFrameComposer().compose(map, PointF(240f, 145f), state, NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
             try {
                 assertEquals(480, decoded.width); assertEquals(240, decoded.height)
-                assertTrue("Map should be visible beside the maneuver card", Color.red(decoded.getPixel(300, 20)) > 35)
-                assertTrue("Map should be visible below the maneuver card", Color.red(decoded.getPixel(10, 80)) > 35)
-                assertTrue("Map should remain visible right of the trip panel", Color.red(decoded.getPixel(300, 205)) > 35)
-                assertTrue("Trip panel occupies the bottom left", Color.red(decoded.getPixel(150, 225)) < 25)
+                // The HUD sits on the right; the Yamaha dashboard draws its zoom buttons on the left.
+                assertTrue("Map should be visible beside the maneuver card", Color.red(decoded.getPixel(180, 20)) > 35)
+                assertTrue("Map should be visible below the maneuver card", Color.red(decoded.getPixel(470, 80)) > 35)
+                assertTrue("Left edge stays clear for the dashboard zoom buttons", Color.red(decoded.getPixel(20, 150)) > 35)
+                assertTrue("Map should remain visible left of the trip panel", Color.red(decoded.getPixel(180, 205)) > 35)
+                assertTrue("Trip panel occupies the bottom right", Color.red(decoded.getPixel(330, 225)) < 25)
                 assertTrue("Credits strip spans the bottom edge", Color.red(decoded.getPixel(470, 236)) < 25)
             } finally { decoded.recycle() }
         } finally { map.recycle() }
@@ -103,7 +105,7 @@ class MapFrameComposerTest {
             val rerouting = decode(composer.compose(map, PointF(240f, 150f), state.copy(navigationStatus = NavigationStatus.REROUTING), NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
             fun iconPixels(bitmap: Bitmap): Int {
                 var count = 0
-                for (y in 12..58) for (x in 12..56) {
+                for (y in 12..58) for (x in 290..336) {
                     val color = bitmap.getPixel(x, y)
                     if (Color.red(color) > 200 && Color.green(color) > 200 && Color.blue(color) > 200) count++
                 }
@@ -120,4 +122,22 @@ class MapFrameComposerTest {
         Unit
     }
 
+    @Test fun roundaboutShowsExitNumberAndDirection() = runBlocking {
+        val map = Bitmap.createBitmap(480, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(44, 60, 76)) }
+        // Heading north into the roundabout, leaving west: third exit, about 90° to the left.
+        val geometry = listOf(GeoPoint(43.360, -5.850), GeoPoint(43.361, -5.850), GeoPoint(43.3612, -5.8502), GeoPoint(43.3612, -5.8510))
+        val roundabout = Maneuver("Toma la tercera salida", 80, 26, 1, 2, 10, roundaboutExitCount = 3)
+        val route = RouteResult(geometry, listOf(Maneuver("Sal", 100, 1, 0, 1, 10), roundabout, Maneuver("Sal de la rotonda", 60, 27, 2, 3, 5), Maneuver("Llegada", 0, 4, 3, 3, 0)), 300, 30)
+        assertEquals(-90f, requireNotNull(roundaboutExitAngle(route, roundabout)), 15f)
+        val state = NavigationState(route = route, nextManeuver = roundabout, distanceToNextManeuverMeters = 120, navigationStatus = NavigationStatus.NAVIGATING)
+        val decoded = decode(MapFrameComposer().compose(map, PointF(182f, 187f), state, NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
+        try {
+            var white = 0
+            for (y in 12..58) for (x in 290..336) { val c = decoded.getPixel(x, y); if (Color.red(c) > 200 && Color.green(c) > 200 && Color.blue(c) > 200) white++ }
+            assertTrue(white > 80)
+            val directory = java.io.File(requireNotNull(System.getProperty("navframe.previewDir"))).apply { mkdirs() }
+            java.io.File(directory, "roundabout.png").outputStream().use { decoded.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        } finally { decoded.recycle(); map.recycle() }
+        Unit
+    }
 }

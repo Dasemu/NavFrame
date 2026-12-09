@@ -42,10 +42,10 @@ class DemoNavigationTest {
         // Never so close that the bend after the turn is off screen.
         assertTrue(approaching.zoom <= slow.zoom)
     }
-    @Test fun guidedCameraShiftsRiderRightOfTheGuidancePanels() {
+    @Test fun guidedCameraShiftsRiderLeftOfTheGuidancePanels() {
         val route = RouteResult(listOf(GeoPoint(43.36, -5.85), GeoPoint(43.365, -5.845)), emptyList(), 1000, 60)
         val policy = TftCameraPolicy()
-        assertTrue(policy.parameters(NavigationState(route = route, navigationStatus = NavigationStatus.NAVIGATING)).riderAnchorX > 0.55f)
+        assertTrue(policy.parameters(NavigationState(route = route, navigationStatus = NavigationStatus.NAVIGATING)).riderAnchorX < 0.45f)
         assertEquals(0.5f, policy.parameters(NavigationState(route = route, navigationStatus = NavigationStatus.ROUTE_PREVIEW)).riderAnchorX)
     }
     @Test fun riderZoomOffsetIsBoundedAndApplied() {

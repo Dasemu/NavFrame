@@ -166,6 +166,29 @@ class RouteDemo(private val route: RouteResult, private val speedMetersPerSecond
 }
 
 enum class ManeuverDirection { LEFT, RIGHT, STRAIGHT, UTURN, ROUNDABOUT, ARRIVAL, UNKNOWN }
+
+/**
+ * Direction of a roundabout exit relative to the entry heading, in degrees clockwise from straight
+ * ahead (-180..180), from the route geometry: the heading into the roundabout entry versus the heading
+ * leaving it where the following (exit) maneuver begins. Null when the geometry cannot tell.
+ */
+fun roundaboutExitAngle(route: RouteResult, maneuver: Maneuver): Float? {
+    if (maneuverDirection(maneuver.type) != ManeuverDirection.ROUNDABOUT) return null
+    val index = route.maneuvers.indexOfFirst { it === maneuver }.takeIf { it >= 0 } ?: route.maneuvers.indexOf(maneuver)
+    val entry = maneuver.beginShapeIndex ?: return null
+    val exit = route.maneuvers.getOrNull(index + 1)?.beginShapeIndex ?: return null
+    val points = route.geometry
+    if (entry < 1 || exit <= entry || exit + 1 > points.lastIndex) return null
+    fun heading(a: GeoPoint, b: GeoPoint): Double? {
+        if (a == b) return null
+        val lon = Math.toRadians(b.longitude - a.longitude)
+        val latA = Math.toRadians(a.latitude); val latB = Math.toRadians(b.latitude)
+        return Math.toDegrees(atan2(sin(lon) * cos(latB), cos(latA) * sin(latB) - sin(latA) * cos(latB) * cos(lon)))
+    }
+    val inbound = heading(points[entry - 1], points[entry]) ?: return null
+    val outbound = heading(points[exit], points[exit + 1]) ?: return null
+    return (((outbound - inbound) % 360 + 540) % 360 - 180).toFloat()
+}
 /** Valhalla's stable maneuver type IDs, independent of instruction language. */
 fun maneuverDirection(type: Int?): ManeuverDirection = when (type) {
     2, 9, 10, 11, 18, 20, 23, 37 -> ManeuverDirection.RIGHT

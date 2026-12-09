@@ -145,6 +145,8 @@ fun parseValhallaRoute(json: String, destination: GeoPoint? = null): RouteResult
                     endShapeIndex = end + offset,
                     durationSeconds = maneuver.required("time").scaledInt(1.0),
                     streetNames = names,
+                    // Optional hint: an odd value is ignored rather than rejecting the whole route.
+                    roundaboutExitCount = maneuver.get("roundabout_exit_count")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble?.takeIf { it % 1 == 0.0 && it in 1.0..20.0 }?.toInt(),
                 ))
             }
         }

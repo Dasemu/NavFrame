@@ -64,8 +64,8 @@ class MapFrameComposer {
                 }
                 if (warning != null) {
                     paint.apply { color = dark; style = Paint.Style.FILL }
-                    canvas.drawRoundRect(CARD_LEFT, CARD_TOP, WARNING_CARD_RIGHT, CARD_TOP + 34f, 10f, 10f, paint)
-                    text(fitted(warning, 15f, WARNING_CARD_RIGHT - CARD_LEFT - 20f), CARD_LEFT + 10f, CARD_TOP + 23f, 15f, if (state.navigationStatus == NavigationStatus.ARRIVED) accent else Color.YELLOW)
+                    canvas.drawRoundRect(WARNING_CARD_LEFT, CARD_TOP, CARD_RIGHT, CARD_TOP + 34f, 10f, 10f, paint)
+                    text(fitted(warning, 15f, CARD_RIGHT - WARNING_CARD_LEFT - 20f), WARNING_CARD_LEFT + 10f, CARD_TOP + 23f, 15f, if (state.navigationStatus == NavigationStatus.ARRIVED) accent else Color.YELLOW)
                 } else {
                     paint.apply { color = CARD_COLOR; style = Paint.Style.FILL }
                     canvas.drawRoundRect(CARD_LEFT, CARD_TOP, CARD_RIGHT, CARD_BOTTOM, 10f, 10f, paint)
@@ -73,7 +73,7 @@ class MapFrameComposer {
                     val maneuver = state.nextManeuver
                     val direction = maneuverDirection(maneuver?.type).name
                     canvas.save()
-                    canvas.translate(CARD_LEFT + 28f, (CARD_TOP + CARD_BOTTOM) / 2f)
+                    canvas.translate(CARD_LEFT + 30f, (CARD_TOP + CARD_BOTTOM) / 2f)
                     canvas.scale(1.3f, 1.3f)
                     canvas.rotate(if (direction.contains("LEFT")) -90f else if (direction.contains("RIGHT")) 90f else 0f)
                     paint.apply { style = Paint.Style.STROKE; color = Color.WHITE; strokeWidth = 5f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
@@ -81,22 +81,27 @@ class MapFrameComposer {
                     if (direction == "ARRIVAL") {
                         canvas.drawLine(-8f, 15f, -8f, -15f, paint)
                         canvas.drawPath(Path().apply { moveTo(-8f, -15f); lineTo(13f, -9f); lineTo(-8f, -2f) }, paint)
-                    } else if (direction.contains("ROUNDABOUT")) canvas.drawCircle(0f, 0f, 13f, paint)
+                    } else if (direction.contains("ROUNDABOUT")) drawRoundabout(canvas, paint, state.route?.let { route -> maneuver?.let { roundaboutExitAngle(route, it) } })
                     else if (direction.contains("UTURN") || direction.contains("U_TURN")) {
                         canvas.drawArc(-12f, -14f, 12f, 11f, 180f, 180f, false, paint)
                         canvas.drawLine(-12f, -2f, -12f, 15f, paint); canvas.drawLine(12f, -2f, 12f, 15f, paint)
                     } else canvas.drawPath(icon, paint)
                     canvas.restore()
                     paint.strokeCap = Paint.Cap.BUTT
-                    val textLeft = CARD_LEFT + 60f
+                    val textLeft = CARD_LEFT + 64f
                     val textWidth = CARD_RIGHT - textLeft - 8f
                     if (imported) text(fitted("Sigue el trazado", 17f, textWidth), textLeft, CARD_TOP + 34f, 17f)
                     else {
                         val next = state.distanceToNextManeuverMeters?.let { formatDistance(it) } ?: "-- m"
-                        text(fitted(next, 32f, textWidth), textLeft, CARD_TOP + 41f, 32f)
+                        val exit = maneuver?.roundaboutExitCount?.takeIf { direction == "ROUNDABOUT" }
+                        if (exit == null) text(fitted(next, 32f, textWidth), textLeft, CARD_TOP + 41f, 32f)
+                        else {
+                            text(fitted(next, 28f, textWidth), textLeft, CARD_TOP + 30f, 28f)
+                            text(fitted("$exit.ª salida", 15f, textWidth), textLeft, CARD_TOP + 49f, 15f)
+                        }
                     }
                 }
-                if (mode == NavigationMode.MAP_DEMO) text("DEMO", WIDTH - 42f, 14f, 11f, Color.YELLOW)
+                if (mode == NavigationMode.MAP_DEMO) text("DEMO", CARD_RIGHT - 34f, CARD_BOTTOM + 14f, 11f, Color.YELLOW)
             } else if (preview) {
                 val route = requireNotNull(state.route)
                 val summary = if (route.imported && route.maneuvers.isEmpty()) "GPX · %.1f km · seguir trazado".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0) else "PREVIA · %.1f km · %d min".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0, (route.durationSeconds + 59) / 60)
@@ -121,7 +126,7 @@ class MapFrameComposer {
 
             var speedBottom = footer.toFloat()
             if (guidanceVisible) {
-                // Trip panel, bottom left: time remaining large, then distance and arrival time.
+                // Trip panel, bottom right: time remaining large, then distance and arrival time.
                 val valid = !lost && !unavailable && map != null && state.navigationStatus in setOf(NavigationStatus.NAVIGATING, NavigationStatus.ARRIVED)
                 val eta = if (valid) state.etaEpochMillis else null
                 val duration = eta?.let { formatDuration(it - System.currentTimeMillis()) } ?: "-- min"
@@ -129,14 +134,15 @@ class MapFrameComposer {
                 val arrival = eta?.let { java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(java.util.Date(it)) } ?: "--:--"
                 val panelTop = footer - TRIP_PANEL_HEIGHT
                 paint.apply { color = dark; style = Paint.Style.FILL }
-                canvas.drawRoundRect(0f, panelTop.toFloat(), TRIP_PANEL_WIDTH, footer + 12f, 12f, 12f, paint)
-                text(fitted(duration, 22f, TRIP_PANEL_WIDTH - 20f), 10f, panelTop + 23f, 22f, accent)
-                text(fitted("$remaining · $arrival", 13f, TRIP_PANEL_WIDTH - 20f), 10f, panelTop + 40f, 13f)
+                val panelLeft = WIDTH - TRIP_PANEL_WIDTH
+                canvas.drawRoundRect(panelLeft, panelTop.toFloat(), WIDTH + 12f, footer + 12f, 12f, 12f, paint)
+                text(fitted(duration, 22f, TRIP_PANEL_WIDTH - 20f), panelLeft + 10f, panelTop + 23f, 22f, accent)
+                text(fitted("$remaining · $arrival", 13f, TRIP_PANEL_WIDTH - 20f), panelLeft + 10f, panelTop + 40f, 13f)
                 speedBottom = panelTop.toFloat()
             }
             // Current speed, small: the Yamaha panel already shows it in full size.
             if (map != null && !unavailable && !lost) {
-                val cx = 8f + SPEED_RADIUS; val cy = speedBottom - 6f - SPEED_RADIUS
+                val cx = WIDTH - 8f - SPEED_RADIUS; val cy = speedBottom - 6f - SPEED_RADIUS
                 paint.apply { color = dark; style = Paint.Style.FILL }
                 canvas.drawCircle(cx, cy, SPEED_RADIUS, paint)
                 paint.apply { color = accent; style = Paint.Style.STROKE; strokeWidth = 2f }
@@ -152,6 +158,32 @@ class MapFrameComposer {
             val bytes = ByteArrayOutputStream().use { out -> check(bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)); out.toByteArray() }
             TftFrame(encodedBytes = bytes, timestampMs = System.currentTimeMillis())
         } finally { bitmap.recycle() }
+    }
+
+    /**
+     * Roundabout icon in the maneuver card's local units, like the usual navigation glyph: a thin ring,
+     * and the path to ride drawn thick — in from below, anticlockwise round the ring (right-hand traffic)
+     * and out at [exitAngle] (clockwise from straight ahead) with an arrowhead. Without an angle only the
+     * entry and the ring are drawn; the exit number is shown as text beside the icon.
+     */
+    private fun drawRoundabout(canvas: Canvas, paint: Paint, exitAngle: Float?) {
+        val ring = 9f
+        val color = paint.color
+        paint.apply { strokeWidth = 2.5f; this.color = Color.argb(150, 255, 255, 255) }
+        canvas.drawCircle(0f, 0f, ring, paint)
+        paint.apply { strokeWidth = 4.5f; this.color = color }
+        canvas.drawLine(0f, 19f, 0f, ring, paint)
+        if (exitAngle == null) return
+        // Canvas angles: 0° east, clockwise positive. Entry is at the bottom (90°); the exit sits at
+        // exitAngle - 90°. Riding anticlockwise on screen means a negative sweep.
+        var sweep = exitAngle - 180f
+        if (sweep > -25f) sweep -= 360f
+        canvas.drawArc(-ring, -ring, ring, ring, 90f, sweep, false, paint)
+        canvas.save()
+        canvas.rotate(exitAngle)
+        canvas.drawLine(0f, -ring, 0f, -19f, paint)
+        canvas.drawPath(Path().apply { moveTo(-5.5f, -13.5f); lineTo(0f, -19.5f); lineTo(5.5f, -13.5f) }, paint)
+        canvas.restore()
     }
 
     /** Heading-up motorcycle seen from above and behind, centred on the projected rider position. */
@@ -209,11 +241,12 @@ class MapFrameComposer {
         const val PREVIEW_HEIGHT = 36
         const val STATUS_HEIGHT = 20
         const val MIN_MAP_HEIGHT = 88
-        private const val CARD_LEFT = 6f
+        // The guidance HUD sits on the right: the Yamaha dashboard overlays its own zoom buttons on the left.
+        private const val CARD_RIGHT = WIDTH - 6f
+        private const val CARD_LEFT = CARD_RIGHT - 190f
         private const val CARD_TOP = 6f
-        private const val CARD_RIGHT = 196f
         private const val CARD_BOTTOM = 62f
-        private const val WARNING_CARD_RIGHT = 330f
+        private const val WARNING_CARD_LEFT = WIDTH - 330f
         private val CARD_COLOR = Color.rgb(22, 128, 84)
         private const val TRIP_PANEL_WIDTH = 168f
         private const val TRIP_PANEL_HEIGHT = 46

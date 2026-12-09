@@ -72,10 +72,10 @@ class MapLibreTftRenderer(context: Context, private val source: MapDataSource, p
         connectivity.refresh()
         val position = LatLng(state.position.latitude, state.position.longitude)
         val camera = TftCameraPolicy(zoomOffset()).parameters(state)
-        // Top/left padding moves the focal point (the rider) to riderAnchorY/riderAnchorX of the frame.
+        // Top and left/right padding move the focal point (the rider) to riderAnchorY/riderAnchorX of the frame.
         val cameraPosition = CameraPosition.Builder().target(position).zoom(camera.zoom)
             .bearing(camera.bearingDegrees.toDouble()).tilt(camera.pitchDegrees)
-            .padding(((2 * camera.riderAnchorX - 1) * 480.0).coerceAtLeast(0.0), ((2 * camera.riderAnchorY - 1) * 240.0).coerceAtLeast(0.0), 0.0, 0.0).build()
+            .padding(((2 * camera.riderAnchorX - 1) * 480.0).coerceAtLeast(0.0), ((2 * camera.riderAnchorY - 1) * 240.0).coerceAtLeast(0.0), ((1 - 2 * camera.riderAnchorX) * 480.0).coerceAtLeast(0.0), 0.0).build()
         val current = snapshotter ?: run {
             val tile = source.tileSource()
             val builder = if (tile.uri.startsWith("asset://")) Style.Builder().fromJson(context.assets.open(tile.uri.removePrefix("asset://")).bufferedReader().use { it.readText() })
