@@ -124,11 +124,11 @@ class MapFrameComposerTest {
 
     @Test fun roundaboutShowsExitNumberAndDirection() = runBlocking {
         val map = Bitmap.createBitmap(480, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(44, 60, 76)) }
-        // Heading north into the roundabout, leaving east: third exit, about 90° to the right.
-        val geometry = listOf(GeoPoint(43.360, -5.850), GeoPoint(43.361, -5.850), GeoPoint(43.3612, -5.8498), GeoPoint(43.3612, -5.8490))
+        // Heading north into the roundabout, leaving west: third exit, about 90° to the left.
+        val geometry = listOf(GeoPoint(43.360, -5.850), GeoPoint(43.361, -5.850), GeoPoint(43.3612, -5.8502), GeoPoint(43.3612, -5.8510))
         val roundabout = Maneuver("Toma la tercera salida", 80, 26, 1, 2, 10, roundaboutExitCount = 3)
         val route = RouteResult(geometry, listOf(Maneuver("Sal", 100, 1, 0, 1, 10), roundabout, Maneuver("Sal de la rotonda", 60, 27, 2, 3, 5), Maneuver("Llegada", 0, 4, 3, 3, 0)), 300, 30)
-        assertEquals(90f, requireNotNull(roundaboutExitAngle(route, roundabout)), 15f)
+        assertEquals(-90f, requireNotNull(roundaboutExitAngle(route, roundabout)), 15f)
         val state = NavigationState(route = route, nextManeuver = roundabout, distanceToNextManeuverMeters = 120, navigationStatus = NavigationStatus.NAVIGATING)
         val decoded = decode(MapFrameComposer().compose(map, PointF(182f, 187f), state, NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
         try {
