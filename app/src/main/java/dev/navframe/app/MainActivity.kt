@@ -23,6 +23,11 @@ open class MainActivity : Activity() {
     private var searchJob: Job? = null
     private var positionWait: Job? = null
     private var importJob: Job? = null
+    private var updateChecks: Job? = null
+    private var updateTask: Job? = null
+    private var updateDialog: AlertDialog? = null
+    private val updatePreferences by lazy { AppUpdatePreferences(applicationContext) }
+    private val updateChecker = AppUpdateChecker()
     private var lastImportedRoute: ImportedRoute? = null
     private var pendingImportUri: Uri? = null
     private var searchGeneration = 0L
@@ -106,7 +111,7 @@ open class MainActivity : Activity() {
             setOnClickListener { withPermissions(Action.CONNECT) }; contentDescription = "Estado Yamaha. Tocar para conectar"
         }
         toolbar.addView(connectionInfo, LinearLayout.LayoutParams(0, dp(48), 1f))
-        toolbar.addView(button("☰") { AlertDialog.Builder(this).setTitle("NavFrame").setItems(arrayOf("Ajustes", "Mapas offline", "Lugares cercanos", "Cargar ruta GPX", "Información y licencias")) { _, item -> when(item) { 0 -> showSettings(); 1 -> showOfflineMaps(); 2 -> showPlaces(); 3 -> chooseRouteFile(); 4 -> showInfo() } }.show() }.apply { contentDescription = "Abrir menú" }, LinearLayout.LayoutParams(dp(56), dp(48)))
+        toolbar.addView(button("☰") { AlertDialog.Builder(this).setTitle("NavFrame").setItems(arrayOf("Ajustes", "Mapas offline", "Lugares cercanos", "Cargar ruta GPX", "Buscar actualizaciones", "Información y licencias")) { _, item -> when(item) { 0 -> showSettings(); 1 -> showOfflineMaps(); 2 -> showPlaces(); 3 -> chooseRouteFile(); 4 -> checkForUpdate(manual = true); 5 -> showInfo() } }.show() }.apply { contentDescription = "Abrir menú" }, LinearLayout.LayoutParams(dp(56), dp(48)))
         top.addView(toolbar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         val searchRow = row().apply { background = rounded(0xF217212D.toInt(), 18); elevation = dp(6).toFloat(); setPadding(dp(8), 0, dp(4), 0) }
         searchQuery = edit("Buscar calles y lugares").apply {
@@ -183,13 +188,94 @@ open class MainActivity : Activity() {
     protected open fun recenterPhoneMap() { phoneMap?.recenter() }
 
     override fun onStart() { super.onStart(); uiStarted = true; phoneMap?.onStart(); bound = bindService(Intent(this, TftService::class.java), connection, Context.BIND_AUTO_CREATE) }
-    override fun onResume() { super.onResume(); uiResumed = true; phoneMap?.onResume(); refreshPermissions(); tryAutoConnect() }
-    override fun onPause() { uiResumed = false; phoneMap?.onPause(); super.onPause() }
+    override fun onResume() { super.onResume(); uiResumed = true; phoneMap?.onResume(); refreshPermissions(); tryAutoConnect(); startUpdateChecks() }
+    override fun onPause() { uiResumed = false; updateChecks?.cancel(); updateChecks = null; phoneMap?.onPause(); super.onPause() }
     override fun onStop() { uiStarted = false; hidePositionNotice(); placesDialog?.dismiss(); placesJob?.cancel(); placesGeneration++; viewportPlaces.cancel(); service?.setPhoneVisible(false); cancelSearch(); positionWait?.cancel(); observers?.cancel(); if (bound) unbindService(connection); bound = false; service = null; phoneMap?.onStop(); super.onStop() }
-    override fun onDestroy() { hidePositionNotice(); routeDialog?.dismiss(); viewportPlaces.cancel(); scope.cancel(); phoneMap?.onDestroy(); phoneMap = null; super.onDestroy() }
+    override fun onDestroy() { hidePositionNotice(); routeDialog?.dismiss(); updateDialog?.dismiss(); viewportPlaces.cancel(); scope.cancel(); phoneMap?.onDestroy(); phoneMap = null; super.onDestroy() }
     override fun onLowMemory() { super.onLowMemory(); phoneMap?.onLowMemory() }
     override fun onSaveInstanceState(outState: Bundle) { val map = Bundle(); phoneMap?.onSaveInstanceState(map); outState.putBundle("phone_map", map); pendingAction?.let { outState.putString("pending_action", it.name) }; super.onSaveInstanceState(outState) }
     private var radarBanner: TextView? = null
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == AppUpdateInstaller.ACTION_STATUS) handleInstallStatus(intent)
+    }
+    /** Checks GitHub Releases while the phone UI is visible, at most every few hours, outside active guidance. */
+    private fun startUpdateChecks() {
+        if (BuildConfig.DEBUG || updateChecks?.isActive == true) return
+        updateChecks = scope.launch {
+            while (isActive) {
+                if (updatePreferences.checkDue()) checkForUpdate(manual = false)
+                delay(15 * 60 * 1000L)
+            }
+        }
+    }
+    private fun guidanceActive(): Boolean = service?.navigationState?.value?.navigationStatus in setOf(NavigationStatus.NAVIGATING, NavigationStatus.OFF_ROUTE, NavigationStatus.REROUTING, NavigationStatus.GPS_LOST)
+    private fun checkForUpdate(manual: Boolean) {
+        if (manual && BuildConfig.DEBUG) { showUpdateMessage("Actualizaciones", "Esta es una compilación de depuración: su firma no admite instalar encima la release. Descarga la release desde GitHub."); return }
+        if (updateTask?.isActive == true || updateDialog?.isShowing == true) { if (manual) hint.text = "Ya hay una actualización en curso"; return }
+        if (!manual && guidanceActive()) return
+        if (manual) hint.text = "Buscando actualizaciones…"
+        updateTask = scope.launch {
+            val release = try { updateChecker.latest().also { updatePreferences.markChecked() } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) { if (manual) { hint.text = ""; showUpdateMessage("Actualizaciones", error.message ?: "No se pudo consultar GitHub") }; return@launch }
+            if (manual) hint.text = ""
+            val installed = BuildConfig.VERSION_CODE.toLong()
+            when {
+                release == null || release.versionCode <= installed -> if (manual) showUpdateMessage("Actualizaciones", "Tienes la última versión: NavFrame ${BuildConfig.VERSION_NAME}.")
+                manual || (updatePreferences.shouldOffer(release, installed) && !guidanceActive() && uiResumed) -> offerUpdate(release)
+            }
+        }
+    }
+    private fun offerUpdate(release: AppRelease) {
+        updateDialog = AlertDialog.Builder(this).setTitle("Nueva versión disponible")
+            .setMessage("NavFrame ${release.versionName} está publicada (tienes ${BuildConfig.VERSION_NAME}). Se descarga desde GitHub, se comprueba y Android te pide confirmar la instalación. Mapas y ajustes se conservan.")
+            .setPositiveButton("Actualizar") { _, _ -> downloadUpdate(release) }
+            .setNegativeButton("Más tarde") { _, _ -> updatePreferences.postpone(release) }
+            .setNeutralButton("Novedades") { _, _ -> openUrl(release.pageUrl) }
+            .create().also { it.show() }
+    }
+    private fun downloadUpdate(release: AppRelease) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            updateDialog = AlertDialog.Builder(this).setTitle("Permitir actualizaciones")
+                .setMessage("Android necesita que permitas a NavFrame instalar aplicaciones. Actívalo y vuelve a pulsar Actualizar.")
+                .setPositiveButton("Abrir ajustes") { _, _ ->
+                    try { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
+                    catch (_: ActivityNotFoundException) { openAppSettings() }
+                }
+                .setNegativeButton("Cancelar", null).create().also { it.show() }
+            return
+        }
+        val progress = AlertDialog.Builder(this).setTitle("Descargando NavFrame ${release.versionName}").setMessage("0 %").setCancelable(false)
+            .setNegativeButton("Cancelar") { _, _ -> updateTask?.cancel() }.create().also { it.show() }
+        updateDialog = progress
+        updateTask = scope.launch {
+            try {
+                val target = java.io.File(java.io.File(cacheDir, "updates").apply { listFiles()?.filter { it.name != release.apkName }?.forEach { it.delete() } }, release.apkName)
+                val apk = updateChecker.download(release, target) { percent -> runOnUiThread { progress.setMessage("$percent %") } }
+                progress.dismiss()
+                withContext(Dispatchers.IO) { AppUpdateInstaller.install(applicationContext, apk) }
+            } catch (cancelled: CancellationException) { progress.dismiss(); throw cancelled }
+            catch (error: Exception) { progress.dismiss(); showUpdateMessage("No se pudo actualizar", error.message ?: "Error al descargar la actualización") }
+        }
+    }
+    private fun handleInstallStatus(intent: Intent) {
+        when (val status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, android.content.pm.PackageInstaller.STATUS_FAILURE)) {
+            android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                @Suppress("DEPRECATION") val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+                startActivity(confirm)
+            }
+            android.content.pm.PackageInstaller.STATUS_SUCCESS -> Unit
+            android.content.pm.PackageInstaller.STATUS_FAILURE_ABORTED -> hint.text = "Actualización cancelada"
+            android.content.pm.PackageInstaller.STATUS_FAILURE_CONFLICT, android.content.pm.PackageInstaller.STATUS_FAILURE_INCOMPATIBLE ->
+                showUpdateMessage("No se pudo actualizar", "La versión instalada tiene otra firma (por ejemplo, una compilación de depuración). Desinstálala e instala la release desde GitHub.")
+            else -> showUpdateMessage("No se pudo actualizar", intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "El instalador devolvió el estado $status")
+        }
+    }
+    private fun showUpdateMessage(title: String, message: String) {
+        if (isFinishing || isDestroyed) return
+        updateDialog = AlertDialog.Builder(this).setTitle(title).setMessage(message).setPositiveButton("Cerrar", null).create().also { it.show() }
+    }
     private fun observeService() {
         observers?.cancel()
         val current = service ?: return
