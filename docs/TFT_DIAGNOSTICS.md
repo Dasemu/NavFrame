@@ -4,7 +4,7 @@ Starting with NavFrame 0.13.2, map-render failures and the first successful rend
 
 ## Export after an incident
 
-When stationary, open **Menu → Information and licenses → TFT map diagnosis → Share**. In the Spanish UI this is **☰ → Información y licencias → Diagnóstico del mapa TFT → Compartir**.
+When stationary, open **Menu → Settings → Advanced → TFT map diagnosis → Share**. In the Spanish UI this is **☰ → Ajustes → Avanzado → Diagnóstico del mapa TFT → Compartir**.
 
 The shared text includes the current service diagnostic, when available, and the saved history. History remains available when no service is bound. Save it before reinstalling the app or clearing app data. **Clear history** removes saved events after confirmation; it does not stop navigation or erase the current in-memory service diagnostic.
 

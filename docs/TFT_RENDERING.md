@@ -60,7 +60,7 @@ Native composition is checked using `guidance.png` on a test base. This does not
 
 `TftCameraPolicy` places the rider at 78% of the frame height with a 58° pitch, so most of the 480 × 240 image shows the road far ahead. During guidance the rider sits at 62% of the width, clear of the left-hand maneuver card and trip panel; otherwise it is centred. Zoom depends on speed and on the next turn: 15 below 30 km/h or within 200 m of a turn, 14.5 up to 70 km/h, and 14 above. Earlier versions used a 45° pitch and zoom 14.5–15.5, and before that zoom 15–17.5 with no pitch.
 
-The rider can shift the automatic zoom in 0.5 steps between −2 and +2 from **☰ → Ajustes → Zoom del mapa en la pantalla de la moto**, or with the motorcycle's zoom controls when the TFT sends NaviLite zoom requests (see [NAVILITE.md](NAVILITE.md)). The offset is saved and the next frame is redrawn immediately. Pitch and handlebar zoom still need validation on the motorcycle.
+The rider can shift the automatic zoom in 0.5 steps between −2 and +2 from **☰ → Ajustes → Pantalla de la moto → Zoom del mapa**, or with the motorcycle's zoom controls when the TFT sends NaviLite zoom requests (see [NAVILITE.md](NAVILITE.md)). The offset is saved and the next frame is redrawn immediately. Pitch and handlebar zoom still need validation on the motorcycle.
 
 ## Online map fallback
 
