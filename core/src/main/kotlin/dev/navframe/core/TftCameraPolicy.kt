@@ -34,7 +34,7 @@ class TftCameraPolicy(private val zoomOffset: Double = 0.0) {
     companion object {
         const val PITCH_DEGREES = 58.0
         /** Keeps the rider clear of the left-hand maneuver card and trip panel. */
-        const val GUIDED_ANCHOR_X = 0.62f
+        const val GUIDED_ANCHOR_X = 0.38f
         const val ZOOM_STEP = 0.5
         const val MIN_OFFSET = -2.0
         const val MAX_OFFSET = 2.0
