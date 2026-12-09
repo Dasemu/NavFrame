@@ -32,6 +32,8 @@ data class Maneuver(
     val endShapeIndex: Int? = null,
     val durationSeconds: Int = 0,
     val streetNames: List<String> = emptyList(),
+    /** For a roundabout entry, which exit to take (1 = first), when the router reports it. */
+    val roundaboutExitCount: Int? = null,
 )
 data class RouteResult(
     val geometry: List<GeoPoint>,

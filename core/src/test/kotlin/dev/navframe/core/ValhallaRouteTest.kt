@@ -27,6 +27,19 @@ class ValhallaRouteTest {
         assertEquals(0, route.maneuvers.last().distanceMeters)
     }
 
+    @Test fun `roundabout exit count is read when present and ignored when odd`() {
+        fun withExit(value: String): RouteResult {
+            val json = JsonParser.parseString(fixture).asJsonObject
+            json.getAsJsonObject("trip").getAsJsonArray("legs")[0].asJsonObject.getAsJsonArray("maneuvers")[1].asJsonObject
+                .add("roundabout_exit_count", JsonParser.parseString(value))
+            return parseValhallaRoute(json.toString(), GeoPoint(43.36031, -5.85012))
+        }
+        assertEquals(2, withExit("2").maneuvers[1].roundaboutExitCount)
+        assertNull(withExit("0").maneuvers[1].roundaboutExitCount)
+        assertNull(withExit("\"x\"").maneuvers[1].roundaboutExitCount)
+        assertNull(parseValhallaRoute(fixture, GeoPoint(43.36031, -5.85012)).maneuvers[1].roundaboutExitCount)
+    }
+
     @Test fun `miles conversion is explicit`() {
         val route = parseValhallaRoute(fixture.replace("kilometers", "miles").replace("0.052", "1.0"))
         assertEquals(1609, route.distanceMeters)
