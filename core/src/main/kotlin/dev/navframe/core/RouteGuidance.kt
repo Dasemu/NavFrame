@@ -165,6 +165,10 @@ class RouteDemo(private val route: RouteResult, private val speedMetersPerSecond
     }
 }
 
+/** Valhalla RoundaboutEnter. A maneuver this close before it is announced as the roundabout. */
+private const val ROUNDABOUT_ENTER_TYPE = 26
+private const val ROUNDABOUT_APPROACH_METERS = 60.0
+
 enum class ManeuverDirection { LEFT, RIGHT, STRAIGHT, UTURN, ROUNDABOUT, ARRIVAL, UNKNOWN }
 
 /**
@@ -335,7 +339,14 @@ private class RouteLine(private val route: RouteResult) {
         return Projection(nearestDistance, localProgress, localDistance)
     }
     fun guidedState(base: NavigationState, progress: Double, epochMs: Long): NavigationState {
-        val next = indexed.firstOrNull { (_, at) -> at + 5 >= progress }
+        val nextIndex = indexed.indexOfFirst { (_, at) -> at + 5 >= progress }
+        var next = indexed.getOrNull(nextIndex)
+        // Valhalla often puts a short bear/turn on the slip road just before a roundabout. Announce
+        // the roundabout itself from the start, not a stray turn that only switches on entry.
+        val following = indexed.getOrNull(nextIndex + 1)
+        if (next != null && following != null && following.first.type == ROUNDABOUT_ENTER_TYPE &&
+            maneuverDirection(next.first.type) !in setOf(ManeuverDirection.ROUNDABOUT, ManeuverDirection.UTURN, ManeuverDirection.ARRIVAL) &&
+            following.second - next.second <= ROUNDABOUT_APPROACH_METERS) next = following
         val remaining = (total - progress).coerceAtLeast(0.0)
         val etaMs = (route.durationSeconds * 1000.0 * remaining / total).roundToLong()
         return base.copy(nextManeuver = next?.first,
