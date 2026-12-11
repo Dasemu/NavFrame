@@ -90,4 +90,6 @@ data class NavigationState(
     val etaEpochMillis: Long? = null,
     val navigationStatus: NavigationStatus = NavigationStatus.IDLE,
     val accuracyMeters: Float? = null,
+    /** Fixed speed camera ahead, shown as a banner on the HUD while it is approached. */
+    val speedCamera: SpeedCameraAlert? = null,
 )

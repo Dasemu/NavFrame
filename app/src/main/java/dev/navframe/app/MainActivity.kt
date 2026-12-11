@@ -845,7 +845,7 @@ open class MainActivity : Activity() {
         content.addView(voiceRow)
         content.addView(ui.divider())
         val alertPreferences = getSharedPreferences("navigation_alerts", MODE_PRIVATE)
-        content.addView(ui.switchRow("Avisos de radares fijos", "Datos comunitarios de OpenStreetMap, incompletos. Comprueba la normativa y respeta siempre las señales.", alertPreferences.getBoolean("radars_enabled", false)) { alertPreferences.edit().putBoolean("radars_enabled", it).apply() })
+        content.addView(ui.switchRow("Avisos de radares fijos", "Datos comunitarios de OpenStreetMap, incompletos. Comprueba la normativa y respeta siempre las señales.", alertPreferences.getBoolean("radars_enabled", TftService.RADARS_DEFAULT)) { alertPreferences.edit().putBoolean("radars_enabled", it).apply() })
         content.addView(ui.caption("Radares: © OpenStreetMap contributors · ODbL"))
 
         // Motorcycle display: TFT zoom and Yamaha connection.

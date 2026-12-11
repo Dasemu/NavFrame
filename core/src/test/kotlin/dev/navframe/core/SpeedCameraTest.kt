@@ -30,4 +30,28 @@ class SpeedCameraTest {
         engine.update(fix(43.0),listOf(offRoute),0,route=route)
         assertNull(engine.update(fix(43.0001),listOf(offRoute),1000,route=route))
     }
+    @Test fun trackCountsDownUntilTheCameraIsPassed() {
+        val engine = SpeedCameraAlertEngine()
+        val limited = camera.copy(maxSpeedKmh = 90)
+        assertNull(engine.track(fix(43.0), 0))
+        engine.update(fix(43.0),listOf(limited),0,route=route)
+        val alert = requireNotNull(engine.update(fix(43.0001),listOf(limited),1000,route=route))
+        assertEquals(90, alert.maxSpeedKmh)
+        val near = requireNotNull(engine.track(fix(43.003), 5000))
+        assertEquals(110, near.distanceMeters)
+        assertEquals("Radar a 110 m (90 km/h)", near.label)
+        assertNull(engine.track(fix(43.0039), 9000))
+        assertNull(engine.track(fix(43.003), 10000))
+    }
+    @Test fun trackEndsWhenMovingAwayOrStale() {
+        val engine = SpeedCameraAlertEngine()
+        engine.update(fix(43.0),listOf(camera),0,route=route)
+        engine.update(fix(43.0001),listOf(camera),1000,route=route)
+        assertEquals("Radar a 430 m", engine.track(fix(43.0001), 2000)?.label)
+        assertNull(engine.track(fix(42.9995), 3000))
+        engine.reset()
+        engine.update(fix(43.0),listOf(camera),0,route=route)
+        engine.update(fix(43.0001),listOf(camera),1000,route=route)
+        assertNull(engine.track(fix(43.001), 2000, fixAgeMs = 20_000))
+    }
 }

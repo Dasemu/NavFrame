@@ -132,12 +132,15 @@ class OfflinePlaceRepository(context: Context) {
                 currentCoroutineContext().ensureActive()
                 SQLiteDatabase.openDatabase(source.path, null, SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS).use { db ->
                     val hasCameras = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='speed_cameras'", null).use { it.moveToFirst() }
-                    if (hasCameras) db.rawQuery("SELECT id,latitude,longitude,direction FROM speed_cameras WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? LIMIT 500", arrayOf(
+                    // camera_schema 2 adds `maxspeed` (km/h); schema 1 packs have no limit to show.
+                    val hasLimit = hasCameras && db.rawQuery("SELECT 1 FROM pragma_table_info('speed_cameras') WHERE name='maxspeed'", null).use { it.moveToFirst() }
+                    if (hasCameras) db.rawQuery("SELECT id,latitude,longitude,direction,${if (hasLimit) "maxspeed" else "NULL"} FROM speed_cameras WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ? LIMIT 500", arrayOf(
                         (center.latitude-delta).toString(), (center.latitude+delta).toString(), (center.longitude-longitudeDelta).toString(), (center.longitude+longitudeDelta).toString())).use { cursor ->
                         while (cursor.moveToNext()) {
                             val point = GeoPoint(cursor.getDouble(1), cursor.getDouble(2))
                             if (cameraDistance(center, point) <= 700 && (manifest?.covers(point) ?: OfflineBounds.ASTURIAS.contains(point.latitude, point.longitude)))
-                                found += SpeedCamera(cursor.getString(0), point, if (cursor.isNull(3)) null else cursor.getString(3))
+                                found += SpeedCamera(cursor.getString(0), point, if (cursor.isNull(3)) null else cursor.getString(3),
+                                    if (cursor.isNull(4)) null else cursor.getInt(4).takeIf { it in 5..200 })
                         }
                     }
                 }

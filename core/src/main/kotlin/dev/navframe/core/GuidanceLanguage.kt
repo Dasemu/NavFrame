@@ -46,12 +46,12 @@ enum class GuidanceLanguage(val tag: String, val nativeName: String) {
         FRENCH -> if (now) "Maintenant, $instruction" else "Dans $distance mètres, $instruction"
         ITALIAN -> if (now) "Ora, $instruction" else "Tra $distance metri, $instruction"
     }
-    fun camera(distance: Int): String = when (this) {
-        SPANISH -> "Posible radar fijo cerca, a unos $distance metros."
-        ENGLISH -> "Possible fixed speed camera nearby, about $distance meters away."
-        GERMAN -> "Möglicher stationärer Blitzer in etwa $distance Metern."
-        FRENCH -> "Radar fixe possible à environ $distance mètres."
-        ITALIAN -> "Possibile autovelox fisso a circa $distance metri."
+    fun camera(distance: Int, maxSpeedKmh: Int? = null): String = when (this) {
+        SPANISH -> "Radar fijo a unos $distance metros" + (maxSpeedKmh?.let { ", limitado a $it." } ?: ".")
+        ENGLISH -> "Fixed speed camera in about $distance meters" + (maxSpeedKmh?.let { ", limit $it." } ?: ".")
+        GERMAN -> "Stationärer Blitzer in etwa $distance Metern" + (maxSpeedKmh?.let { ", Limit $it." } ?: ".")
+        FRENCH -> "Radar fixe à environ $distance mètres" + (maxSpeedKmh?.let { ", limité à $it." } ?: ".")
+        ITALIAN -> "Autovelox fisso a circa $distance metri" + (maxSpeedKmh?.let { ", limite $it." } ?: ".")
     }
     companion object {
         /** Unsupported system locales consistently use English for TTS, templates and routing. */
