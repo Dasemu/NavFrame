@@ -228,11 +228,15 @@ fun maneuverIcon(route: RouteResult?, maneuver: Maneuver?): ManeuverIcon {
     val nominal = when (style) { ManeuverStyle.SLIGHT -> 45f; ManeuverStyle.SHARP -> 135f; ManeuverStyle.TURN -> 90f; else -> 45f }
     if (style !in setOf(ManeuverStyle.TURN, ManeuverStyle.SLIGHT, ManeuverStyle.SHARP)) return ManeuverIcon(direction, style, sign * nominal)
     val measured = if (route != null && maneuver != null) maneuverTurnAngle(route, maneuver) else null
+    // Valhalla's "bear right/left" (es-ES "Siga por la derecha") is often a carriageway split or
+    // re-merge where the road barely bends: below the smallest slight angle, draw it as a fork.
+    if (style == ManeuverStyle.SLIGHT && measured != null && abs(measured) < SLIGHT_AS_FORK_DEGREES) return ManeuverIcon(direction, ManeuverStyle.KEEP, sign * nominal)
     // Each type keeps a plausible range, so a short or noisy shape cannot turn "slight" into a right angle.
     val range = when (style) { ManeuverStyle.SLIGHT -> 25f..60f; ManeuverStyle.SHARP -> 110f..155f; else -> 30f..135f }
     val magnitude = measured?.takeIf { it * sign > 0 }?.let { abs(it).coerceIn(range) } ?: nominal
     return ManeuverIcon(direction, style, sign * magnitude)
 }
+private const val SLIGHT_AS_FORK_DEGREES = 25f
 
 /**
  * Turn at the start of [maneuver] from the route geometry, in degrees clockwise from straight ahead

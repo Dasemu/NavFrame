@@ -343,5 +343,10 @@ class RouteGuidanceTest {
         // A slight turn never grows into a right angle, whatever the shape says.
         val slight = square.copy(maneuvers = listOf(square.maneuvers.single().copy(type = 9)))
         assertEquals(60f, maneuverIcon(slight, slight.maneuvers.single()).angle)
+        // A "bear right" that barely bends (carriageway split before a roundabout) is a fork, not a turn.
+        val split = straight.copy(maneuvers = listOf(straight.maneuvers.single().copy(type = 9)))
+        assertEquals(ManeuverIcon(ManeuverDirection.RIGHT, ManeuverStyle.KEEP, 45f), maneuverIcon(split, split.maneuvers.single()))
+        val bear = shallow.copy(maneuvers = listOf(turn.copy(type = 9)))
+        assertEquals(ManeuverStyle.SLIGHT, maneuverIcon(bear, bear.maneuvers.single()).style)
     }
 }
