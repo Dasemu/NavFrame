@@ -72,7 +72,7 @@ class RenderScheduler(private val config: RenderScheduleConfig = RenderScheduleC
         old.navigationStatus != fresh.navigationStatus || old.route != fresh.route ||
         old.bearing.isFinite() != fresh.bearing.isFinite() || old.speed.isFinite() != fresh.speed.isFinite() ||
         accuracyChanged(old.accuracyMeters, fresh.accuracyMeters) ||
-        old.nextManeuver?.instruction != fresh.nextManeuver?.instruction ||
+        old.nextManeuver?.instruction != fresh.nextManeuver?.instruction || old.speedCamera != fresh.speedCamera ||
         label(old.distanceToNextManeuverMeters) != label(fresh.distanceToNextManeuverMeters) ||
         label(old.remainingDistanceMeters) != label(fresh.remainingDistanceMeters) ||
         old.etaEpochMillis?.div(60_000) != fresh.etaEpochMillis?.div(60_000) ||
