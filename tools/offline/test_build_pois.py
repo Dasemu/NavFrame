@@ -11,6 +11,17 @@ spec.loader.exec_module(pipeline)
 
 
 class PoiPipelineTest(unittest.TestCase):
+    def test_overlapping_official_polygon_parts_are_repaired(self):
+        # Two overlapping outer rings, as in some Geofabrik polygons (jiangsu, kanto).
+        text = "x\n1\n0 0\n2 0\n2 2\n0 2\n0 0\nEND\n2\n1 1\n3 1\n3 3\n1 3\n1 1\nEND\nEND\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "region.poly"
+            path.write_text(text)
+            geometry = pipeline.read_poly(path)
+        self.assertTrue(geometry.is_valid)
+        self.assertAlmostEqual(geometry.area, 7.0)
+        self.assertTrue(geometry.covers(__import__("shapely.geometry", fromlist=["Point"]).Point(2.5, 2.5)))
+
     def test_categories_do_not_claim_every_motorcycle_shop_repairs(self):
         self.assertEqual("FUEL", pipeline.category({"amenity": "fuel"}))
         self.assertEqual("SHOPPING", pipeline.category({"shop": "motorcycle", "motorcycle:repair": "no"}))

@@ -8,6 +8,10 @@ import re
 
 PREFIX = 'offline-global-2026-09-batch-'
 DEFAULT = Path(__file__).with_name('campaign-global-2026-09.json')
+# Geofabrik extracts that merge regions already published on their own. They exceed the
+# input or package budget and add no coverage, so campaigns never build them.
+AGGREGATES = frozenset({'alps', 'britain-and-ireland', 'dach', 'sea',
+                        'us', 'us-midwest', 'us-northeast', 'us-south', 'us-west'})
 
 
 def create(sources, catalog, source_bytes, catalog_bytes):
@@ -19,7 +23,8 @@ def create(sources, catalog, source_bytes, catalog_bytes):
     published = {entry.get('region') for entry in catalog['regions'] if entry.get('region')}
     published_packages = {entry['manifest']['id'] for entry in catalog['regions']}
     excluded = sorted(identifier for identifier in ids if identifier in published or 'gf-' + identifier.replace('/', '-') in published_packages)
-    selected = sorted(set(ids) - parents - set(excluded))
+    aggregates = sorted(AGGREGATES & set(ids))
+    selected = sorted(set(ids) - parents - set(excluded) - set(aggregates))
     slugs = [identifier.replace('/', '-') for identifier in selected]
     if len(slugs) != len(set(slugs)):
         raise ValueError('Package slug collision')
@@ -27,6 +32,7 @@ def create(sources, catalog, source_bytes, catalog_bytes):
             'sourceSha256': hashlib.sha256(source_bytes).hexdigest(),
             'catalogSha256': hashlib.sha256(catalog_bytes).hexdigest(),
             'excludedParents': sorted(set(ids) & parents), 'excludedPublished': excluded,
+            'excludedAggregates': aggregates,
             'batches': [{'tag': PREFIX + f'{i // 32 + 1:03d}', 'regions': selected[i:i + 32]}
                         for i in range(0, len(selected), 32)]}
 
@@ -48,10 +54,15 @@ def select(campaign, tag):
             selected = ids
     if len(all_ids) != len(set(all_ids)) or len(all_tags) != len(set(all_tags)):
         raise ValueError('Duplicate campaign region or tag')
-    if set(all_ids) & (set(campaign['excludedParents']) | set(campaign['excludedPublished'])):
+    excluded = set(campaign['excludedParents']) | set(campaign['excludedPublished'])
+    if set(all_ids) & (excluded | set(campaign.get('excludedAggregates', []))):
         raise ValueError('Campaign includes excluded region')
     if selected is None:
         raise ValueError('Tag is not present in frozen campaign')
+    # Campaigns frozen before AGGREGATES existed still list them; skip them at build time.
+    selected = [identifier for identifier in selected if identifier not in AGGREGATES]
+    if not selected:
+        raise ValueError('Campaign batch only holds aggregate regions')
     return {'region': selected}
 
 
