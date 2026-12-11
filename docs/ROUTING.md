@@ -79,3 +79,22 @@ Stops can also be added with the **+** next to a search result, with **Añadir p
 Rerouting keeps the stops: the plan stores its `via` list and, on a reroute, `remainingStops(route, via, progress, position)` (core, `RouteStops.kt`) drops those whose position along the route is behind the tracker's frozen progress or that are within 60 m of the rider. The request is origin → remaining stops → destination, and the replacement plan keeps only those, so later reroutes stay consistent. Stops skipped while off route (still ahead of the progress) are kept. Imported GPX routes never use this: they rejoin their own geometry.
 
 Tests: `RouteStopsTest` (stop list, remaining stops, loops), `TftServiceStopsTest` (stops passed to the engine and reroute through the remaining ones), `MainActivityDestinationTest` (stop UI and long-press sheet).
+
+## ETA during guidance
+
+The router's travel time is often far from real riding. On the FOSSGIS server, roads without a speed limit get conservative default speeds (residential streets around 14 km/h, many secondary roads around 26–38 km/h even with a 60 km/h limit), so routes that avoid motorways can come out close to twice the real time. Guidance therefore corrects the ETA with the rider's own pace:
+
+- The router's time is spread along the route by each maneuver's own time, not by distance alone, so slow urban stretches and fast roads keep their weight.
+- Between on-route fixes, the time actually taken is compared with the router's time for the same stretch (`RidePace`). Recent riding weighs more, and the correction only takes full effect after about three minutes of expected travel; the factor is limited to 0.4–1.6.
+- Stops of up to two minutes (traffic lights, queues) count as riding; longer stops (fuel, photos) do not. GPS loss and off-route gaps are skipped.
+- A recalculated route keeps the pace learned so far on the trip.
+
+### Rider pace profile
+
+With **Ajustes › Aprender mi ritmo** on (default), each guided trip also feeds a profile kept in the app's private no-backup storage (`rider-profile.json`, `RiderProfile` in core). Nothing is sent anywhere and no GPS track is stored:
+
+- Router seconds and real seconds per day part (night, 7–10 h, 10–17 h, 17–21 h) and per router speed band (under 20, 20–30, 30–45, 45–70 and over 70 km/h), which stands in for the road type. A band or day part with little data leans on the broader figures (600 s prior). Each cell keeps at most four hours of router time, so old riding fades.
+- The start, end, length, router time and real time of the last 100 trips that arrived without a recalculation. A new route whose ends are within 400 m of a past trip and whose length is within 20 % pulls the estimate towards the median of those trips (weight n / (n + 2)).
+- Trips shorter than two minutes of riding are not learned. Demo and imported routes are not learned from.
+
+The preview time (phone and TFT) and the starting ETA come from this profile; during the trip the in-trip pace corrects on top of it. **Borrar mi ritmo** deletes the file, and turning the switch off stops learning and starts from the router's times again (the in-trip correction still applies) without deleting anything.

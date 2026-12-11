@@ -861,6 +861,20 @@ open class MainActivity : Activity() {
         content.addView(ui.divider())
         content.addView(ui.switchRow("Aviso de tiempo en la ruta", "Antes de salir avisa de lluvia, niebla, tormenta, viento o frío. Envía a Open-Meteo unos pocos puntos de la ruta redondeados a unos 5 km, sin el origen ni el destino exactos.", alertPreferences.getBoolean(TftService.ROUTE_WEATHER_KEY, true)) { alertPreferences.edit().putBoolean(TftService.ROUTE_WEATHER_KEY, it).apply() })
         content.addView(ui.caption("Previsión: Open-Meteo.com · CC BY 4.0"))
+        content.addView(ui.divider())
+        content.addView(ui.switchRow("Aprender mi ritmo", "Ajusta el tiempo de llegada a cómo conduces tú, según el tipo de vía, la hora y las rutas que repites. Los datos se quedan en el móvil.", current.riderProfileEnabled()) { current.setRiderProfileEnabled(it) })
+        content.addView(ui.divider())
+        var profileRow: LinearLayout? = null
+        profileRow = ui.settingRow("Borrar mi ritmo", current.riderProfileSummary(), value = null) {
+            AlertDialog.Builder(this).setTitle("¿Borrar tu ritmo aprendido?")
+                .setMessage("El tiempo de llegada volverá a ser el del servidor de rutas hasta que vuelvas a rodar con guiado.")
+                .setPositiveButton("Borrar") { _, _ ->
+                    current.clearRiderProfile()
+                    profileRow?.let { ui.subtitleOf(it)?.text = current.riderProfileSummary() }
+                    hint.text = "Ritmo borrado"
+                }.setNegativeButton("Cancelar", null).show()
+        }
+        content.addView(profileRow)
 
         // Motorcycle display: TFT zoom and Yamaha connection.
         content.addView(ui.sectionHeader("Pantalla de la moto"))
