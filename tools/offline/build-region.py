@@ -139,8 +139,9 @@ def main():
         shutil.copyfile(args.pois_sqlite, poi_file)
     else:
         subprocess.run([args.python, str(POI_BUILDER), "--pbf", str(args.pbf), "--output", str(poi_file),
-                        "--osm-date", osm_timestamp, "--region", args.id, "--bounds",
-                        f"{south},{west},{north},{east}", "--source-url", source_url,
+                        "--osm-date", osm_timestamp, "--region", args.id,
+                        # `=` keeps argparse from reading a negative latitude as an option.
+                        f"--bounds={south},{west},{north},{east}", "--source-url", source_url,
                         "--coverage-poly", str(args.coverage_poly)], cwd=ROOT, check=True)
     manifest = {
         "schemaVersion": 1, "id": args.id, "name": args.name, "version": args.version,

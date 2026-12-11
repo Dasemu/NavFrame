@@ -4,6 +4,7 @@ import argparse
 import hashlib
 from datetime import date
 from html.parser import HTMLParser
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 from urllib.request import urlopen
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
@@ -22,6 +24,13 @@ ROOT = Path(__file__).resolve().parents[2]
 MAX_PARTS = 8
 # Room for the longer final ID and name in a part's manifest compared with its trial build.
 PART_MARGIN = 1024 * 1024
+# Geofabrik and GitHub runners fail transiently (503s under load, read timeouts, resets).
+RETRY_STATUS = {429, 500, 502, 503, 504}
+RETRY_DELAYS = (15, 60, 180)
+
+
+class UnofficialRedirectError(ValueError):
+    """A request was redirected outside the official Geofabrik download tree."""
 
 
 def official_url(url):
@@ -30,13 +39,35 @@ def official_url(url):
     return url
 
 
+def retrying(action, description, delays=RETRY_DELAYS):
+    """Run a network action, retrying transient failures with growing delays."""
+    for delay in (*delays, None):
+        try:
+            return action()
+        except (URLError, TimeoutError, ConnectionError, HTTPException) as error:
+            permanent = isinstance(error, HTTPError) and error.code not in RETRY_STATUS
+            if permanent or delay is None:
+                raise
+            if isinstance(error, HTTPError):
+                error.close()
+            print(f'{description} failed ({error}); retrying in {delay}s', file=sys.stderr)
+        time.sleep(delay)
+
+
 def download(url, path, maximum):
     official_url(url)
+    retrying(lambda: download_once(url, path, maximum), f'Download of {url}')
+
+
+def download_once(url, path, maximum):
     path.parent.mkdir(parents=True, exist_ok=True)
     staging = path.with_suffix(path.suffix + '.part')
     try:
         with urlopen(url, timeout=120) as source, staging.open('wb') as target:
-            official_url(source.geturl())
+            try:
+                official_url(source.geturl())
+            except ValueError:
+                raise UnofficialRedirectError(f'{url} redirected to {source.geturl()}') from None
             if int(source.headers.get('Content-Length', 0)) > maximum:
                 raise ValueError('Extract exceeds input budget; select a smaller region or larger runner')
             total = 0
@@ -109,7 +140,8 @@ def download_extract(latest, pbf, checksum, maximum):
         download(latest + '.md5', checksum, 4096)
         verify_extract(pbf, checksum)
         return latest
-    except (URLError, TimeoutError, ExtractChecksumError) as error:
+    except (URLError, TimeoutError, ConnectionError, HTTPException, ExtractChecksumError,
+            UnofficialRedirectError) as error:
         print(f'Latest extract unavailable ({error}); resolving official dated extract', file=sys.stderr)
         if isinstance(error, HTTPError):
             error.close()
@@ -310,8 +342,10 @@ def main():
     if args.index:
         index = json.loads(args.index.read_text())
     else:
-        with urlopen(INDEX, timeout=60) as response:
-            index = json.load(response)
+        def load_index():
+            with urlopen(INDEX, timeout=60) as response:
+                return json.load(response)
+        index = retrying(load_index, 'Geofabrik index download')
     available = regions(index)
     if args.command == 'discover':
         args.output.parent.mkdir(parents=True, exist_ok=True)

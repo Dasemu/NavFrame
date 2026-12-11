@@ -95,6 +95,23 @@ class DatedExtractTest(unittest.TestCase):
         self.assertEqual(actual, self.dated)
         self.assertEqual(requested[-2:], [self.dated, self.dated + '.md5'])
 
+    def test_unofficial_redirect_falls_back_to_dated_pair(self):
+        content = b'OSM test bytes'
+        def fake_download(url, path, maximum):
+            if url == self.latest:
+                raise global_regions.UnofficialRedirectError(url + ' redirected to https://mirror.example/x.pbf')
+            if url.endswith('.html'):
+                path.write_text(self.html)
+            elif url == self.dated:
+                path.write_bytes(content)
+            elif url == self.dated + '.md5':
+                path.write_text(hashlib.md5(content).hexdigest())
+        with tempfile.TemporaryDirectory() as temporary, patch.object(global_regions, 'download', side_effect=fake_download):
+            root = Path(temporary)
+            actual = global_regions.download_extract(self.latest, root / 'region.osm.pbf', root / 'checksum.md5', 4096)
+        self.assertEqual(actual, self.dated)
+
+
     def test_size_budget_error_does_not_fallback(self):
         with patch.object(global_regions, 'download', side_effect=ValueError('input budget')) as downloader:
             with self.assertRaises(ValueError):
@@ -109,3 +126,29 @@ class DatedExtractTest(unittest.TestCase):
             checksum.write_text('0' * 32)
             with self.assertRaises(global_regions.ExtractChecksumError):
                 global_regions.verify_extract(pbf, checksum)
+
+class RetryTest(unittest.TestCase):
+    def run_retrying(self, failures):
+        calls = []
+        def action():
+            calls.append(1)
+            if len(calls) <= len(failures):
+                raise failures[len(calls) - 1]
+            return 'ok'
+        with patch.object(global_regions.time, 'sleep') as sleep:
+            result = global_regions.retrying(action, 'test', delays=(1, 2, 3))
+        return result, len(calls), sleep
+
+    def test_transient_errors_are_retried(self):
+        failures = [HTTPError('u', 503, 'busy', {}, None), TimeoutError('read timed out'), ConnectionResetError()]
+        result, calls, sleep = self.run_retrying(failures)
+        self.assertEqual((result, calls), ('ok', 4))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 3])
+
+    def test_permanent_http_error_is_not_retried(self):
+        with self.assertRaises(HTTPError):
+            self.run_retrying([HTTPError('u', 404, 'missing', {}, None)])
+
+    def test_gives_up_after_last_delay(self):
+        with self.assertRaises(TimeoutError):
+            self.run_retrying([TimeoutError()] * 4)
