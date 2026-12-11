@@ -79,3 +79,14 @@ Stops can also be added with the **+** next to a search result, with **Añadir p
 Rerouting keeps the stops: the plan stores its `via` list and, on a reroute, `remainingStops(route, via, progress, position)` (core, `RouteStops.kt`) drops those whose position along the route is behind the tracker's frozen progress or that are within 60 m of the rider. The request is origin → remaining stops → destination, and the replacement plan keeps only those, so later reroutes stay consistent. Stops skipped while off route (still ahead of the progress) are kept. Imported GPX routes never use this: they rejoin their own geometry.
 
 Tests: `RouteStopsTest` (stop list, remaining stops, loops), `TftServiceStopsTest` (stops passed to the engine and reroute through the remaining ones), `MainActivityDestinationTest` (stop UI and long-press sheet).
+
+## ETA during guidance
+
+The router's travel time is often far from real riding. On the FOSSGIS server, roads without a speed limit get conservative default speeds (residential streets around 14 km/h, many secondary roads around 26–38 km/h even with a 60 km/h limit), so routes that avoid motorways can come out close to twice the real time. Guidance therefore corrects the ETA with the rider's own pace:
+
+- The router's time is spread along the route by each maneuver's own time, not by distance alone, so slow urban stretches and fast roads keep their weight.
+- Between on-route fixes, the time actually taken is compared with the router's time for the same stretch (`RidePace`). Recent riding weighs more, and the correction only takes full effect after about three minutes of expected travel; the factor is limited to 0.4–1.6.
+- Stops of up to two minutes (traffic lights, queues) count as riding; longer stops (fuel, photos) do not. GPS loss and off-route gaps are skipped.
+- A recalculated route keeps the pace learned so far on the trip. Nothing is stored after the trip and nothing leaves the phone.
+
+The route preview still shows the router's own time.
