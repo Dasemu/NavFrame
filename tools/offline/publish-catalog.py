@@ -6,13 +6,28 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
+
+# GitHub's API returns transient 5xx and briefly misses releases created by parallel jobs.
+RETRY_DELAYS = (10, 30, 90)
+
+
+def run_with_retries(command, delays=RETRY_DELAYS):
+    for delay in (*delays, None):
+        try:
+            return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True).stdout
+        except subprocess.CalledProcessError:
+            if delay is None:
+                raise
+            print(f'{command[:3]} failed; retrying in {delay}s', flush=True)
+        time.sleep(delay)
 
 
 def main():
     repository = os.environ['GITHUB_REPOSITORY']
     # gh --paginate --slurp preserves page boundaries; avoid the default 30-release limit.
-    pages = json.loads(subprocess.check_output(['gh', 'api', '--paginate', '--slurp',
-                        f'repos/{repository}/releases?per_page=100'], text=True))
+    pages = json.loads(run_with_retries(['gh', 'api', '--paginate', '--slurp',
+                                         f'repos/{repository}/releases?per_page=100']))
     releases = [release for page in pages for release in page]
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -22,8 +37,8 @@ def main():
             if release['draft'] or not tag.startswith('offline-gf-'):
                 continue
             destination = root / str(release['id'])
-            subprocess.run(['gh', 'release', 'download', tag, '--repo', repository,
-                            '--pattern', 'regional-catalog.json', '--dir', str(destination)], check=True)
+            run_with_retries(['gh', 'release', 'download', tag, '--repo', repository, '--clobber',
+                              '--pattern', 'regional-catalog.json', '--dir', str(destination)])
             fragments.append(destination / 'regional-catalog.json')
         if not fragments:
             raise ValueError('No published regional packages')
@@ -48,12 +63,12 @@ def main():
         existing = subprocess.run(['gh', 'release', 'view', 'offline-catalog', '--repo', repository],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if existing.returncode:
-            subprocess.run(['gh', 'release', 'create', 'offline-catalog', str(output), '--repo', repository,
-                            '--title', 'Offline regional catalog', '--notes',
-                            'Mutable package discovery index. Regional package releases are immutable.', '--latest=false'], check=True)
+            run_with_retries(['gh', 'release', 'create', 'offline-catalog', str(output), '--repo', repository,
+                              '--title', 'Offline regional catalog', '--notes',
+                              'Mutable package discovery index. Regional package releases are immutable.', '--latest=false'])
         else:
-            subprocess.run(['gh', 'release', 'upload', 'offline-catalog', str(output), '--repo', repository,
-                            '--clobber'], check=True)
+            run_with_retries(['gh', 'release', 'upload', 'offline-catalog', str(output), '--repo', repository,
+                              '--clobber'])
 
 
 if __name__ == '__main__':

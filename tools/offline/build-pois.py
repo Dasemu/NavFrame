@@ -115,9 +115,13 @@ def camera_row(osm_id, tags, lat, lon, bounds=BOUNDS, coverage=None):
 
 def read_poly(path):
     from coverage import read_geojson
+    from shapely import make_valid
     from shapely.geometry import shape
     geometry = shape(read_geojson(path))
-    if geometry.is_empty or not geometry.is_valid:
+    if not geometry.is_valid:
+        # Some official polygons have overlapping or self-touching rings (e.g. jiangsu, kanto).
+        geometry = make_valid(geometry, method="structure", keep_collapsed=False)
+    if geometry.is_empty or not geometry.is_valid or geometry.geom_type not in {"Polygon", "MultiPolygon"}:
         raise ValueError("Invalid Geofabrik polygon")
     return geometry
 
