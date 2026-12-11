@@ -305,4 +305,48 @@ class RouteGuidanceTest {
         assertEquals(ManeuverDirection.ARRIVAL, maneuverDirection(6))
         assertEquals(ManeuverDirection.UNKNOWN, maneuverDirection(null))
     }
+
+    @Test fun `forks exits and merges keep their own icon instead of a right angle turn`() {
+        assertEquals(ManeuverStyle.TURN, maneuverStyle(10))
+        assertEquals(ManeuverStyle.SLIGHT, maneuverStyle(9))
+        assertEquals(ManeuverStyle.SHARP, maneuverStyle(14))
+        assertEquals(ManeuverStyle.KEEP, maneuverStyle(23))
+        assertEquals(ManeuverStyle.KEEP, maneuverStyle(22))
+        assertEquals(ManeuverStyle.EXIT, maneuverStyle(20))
+        assertEquals(ManeuverStyle.EXIT, maneuverStyle(18))
+        assertEquals(ManeuverStyle.MERGE, maneuverStyle(37))
+        val exit = maneuverIcon(null, Maneuver("Toma la salida", 300, 20))
+        assertEquals(ManeuverIcon(ManeuverDirection.RIGHT, ManeuverStyle.EXIT, 45f), exit)
+        assertEquals(ManeuverIcon(ManeuverDirection.LEFT, ManeuverStyle.KEEP, -45f), maneuverIcon(null, Maneuver("Mantente a la izquierda", 300, 24)))
+        assertEquals(ManeuverIcon(ManeuverDirection.STRAIGHT, ManeuverStyle.KEEP, 0f), maneuverIcon(null, Maneuver("Sigue recto", 300, 22)))
+        assertEquals(90f, maneuverIcon(null, Maneuver("Gira a la derecha", 300, 10)).angle)
+        assertEquals(-45f, maneuverIcon(null, Maneuver("Gira ligeramente a la izquierda", 300, 16)).angle)
+    }
+
+    @Test fun `turn icon follows the real junction angle but never the wrong side`() {
+        // Heading north, then bearing about 30 degrees to the right at the junction (index 2).
+        val shallow = RouteResult(listOf(GeoPoint(43.0, -5.0), GeoPoint(43.0003, -5.0), GeoPoint(43.0006, -5.0),
+            GeoPoint(43.00083, -4.99981), GeoPoint(43.00106, -4.99962)),
+            listOf(Maneuver("Gira a la derecha", 60, 10, 2, 4, 5)), 120, 10)
+        val turn = shallow.maneuvers.single()
+        assertEquals(30f, requireNotNull(maneuverTurnAngle(shallow, turn)), 5f)
+        assertEquals(30f, maneuverIcon(shallow, turn).angle, 5f)
+        // A true right angle stays a right angle.
+        val square = shallow.copy(geometry = shallow.geometry.take(3) + listOf(GeoPoint(43.0006, -4.9996), GeoPoint(43.0006, -4.9992)))
+        assertEquals(90f, maneuverIcon(square, square.maneuvers.single()).angle, 5f)
+        // Geometry bending left while the router says right keeps the router's side and nominal angle.
+        val contradictory = shallow.copy(geometry = shallow.geometry.take(3) + listOf(GeoPoint(43.0008, -5.0003), GeoPoint(43.001, -5.0006)))
+        assertEquals(90f, maneuverIcon(contradictory, contradictory.maneuvers.single()).angle)
+        // Nearly straight geometry still shows which side to take.
+        val straight = shallow.copy(geometry = shallow.geometry.take(3) + listOf(GeoPoint(43.0009, -4.99999), GeoPoint(43.0012, -4.99998)))
+        assertEquals(30f, maneuverIcon(straight, straight.maneuvers.single()).angle)
+        // A slight turn never grows into a right angle, whatever the shape says.
+        val slight = square.copy(maneuvers = listOf(square.maneuvers.single().copy(type = 9)))
+        assertEquals(60f, maneuverIcon(slight, slight.maneuvers.single()).angle)
+        // A "bear right" that barely bends (carriageway split before a roundabout) is a fork, not a turn.
+        val split = straight.copy(maneuvers = listOf(straight.maneuvers.single().copy(type = 9)))
+        assertEquals(ManeuverIcon(ManeuverDirection.RIGHT, ManeuverStyle.KEEP, 45f), maneuverIcon(split, split.maneuvers.single()))
+        val bear = shallow.copy(maneuvers = listOf(turn.copy(type = 9)))
+        assertEquals(ManeuverStyle.SLIGHT, maneuverIcon(bear, bear.maneuvers.single()).style)
+    }
 }
