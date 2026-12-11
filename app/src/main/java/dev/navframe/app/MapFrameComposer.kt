@@ -71,13 +71,12 @@ class MapFrameComposer {
                     canvas.drawRoundRect(CARD_LEFT, CARD_TOP, CARD_RIGHT, CARD_BOTTOM, 10f, 10f, paint)
                     val imported = state.route?.let { it.imported && it.maneuvers.isEmpty() } == true
                     val maneuver = state.nextManeuver
-                    val direction = maneuverDirection(maneuver?.type).name
+                    val icon = maneuverIcon(state.route, maneuver)
+                    val direction = icon.direction.name
                     canvas.save()
                     canvas.translate(CARD_LEFT + 30f, (CARD_TOP + CARD_BOTTOM) / 2f)
                     canvas.scale(1.3f, 1.3f)
-                    canvas.rotate(if (direction.contains("LEFT")) -90f else if (direction.contains("RIGHT")) 90f else 0f)
                     paint.apply { style = Paint.Style.STROKE; color = Color.WHITE; strokeWidth = 5f; strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND }
-                    val icon = Path().apply { moveTo(0f, 14f); lineTo(0f, -13f); moveTo(-10f, -3f); lineTo(0f, -13f); lineTo(10f, -3f) }
                     if (direction == "ARRIVAL") {
                         canvas.drawLine(-8f, 15f, -8f, -15f, paint)
                         canvas.drawPath(Path().apply { moveTo(-8f, -15f); lineTo(13f, -9f); lineTo(-8f, -2f) }, paint)
@@ -85,7 +84,7 @@ class MapFrameComposer {
                     else if (direction.contains("UTURN") || direction.contains("U_TURN")) {
                         canvas.drawArc(-12f, -14f, 12f, 11f, 180f, 180f, false, paint)
                         canvas.drawLine(-12f, -2f, -12f, 15f, paint); canvas.drawLine(12f, -2f, 12f, 15f, paint)
-                    } else canvas.drawPath(icon, paint)
+                    } else drawTurn(canvas, paint, icon)
                     canvas.restore()
                     paint.strokeCap = Paint.Cap.BUTT
                     val textLeft = CARD_LEFT + 64f
@@ -102,9 +101,33 @@ class MapFrameComposer {
                     }
                 }
                 if (mode == NavigationMode.MAP_DEMO) text("DEMO", CARD_RIGHT - 34f, CARD_BOTTOM + 14f, 11f, Color.YELLOW)
+                state.speedCamera?.let { camera ->
+                    // Speed-camera banner right under the maneuver card, so it never hides the turn or the distance.
+                    val top = if (warning != null) CARD_TOP + 38f else CARD_BOTTOM + 5f
+                    val bottom = top + RADAR_HEIGHT
+                    paint.apply { color = dark; style = Paint.Style.FILL }
+                    canvas.drawRoundRect(CARD_LEFT, top, CARD_RIGHT, bottom, 8f, 8f, paint)
+                    paint.apply { color = RADAR_RED; style = Paint.Style.STROKE; strokeWidth = 2f }
+                    canvas.drawRoundRect(CARD_LEFT + 1f, top + 1f, CARD_RIGHT - 1f, bottom - 1f, 8f, 8f, paint)
+                    var textLeft = CARD_LEFT + 10f
+                    camera.maxSpeedKmh?.let { limit ->
+                        // Speed-limit sign: white disc, red ring, the limit in black.
+                        val radius = RADAR_HEIGHT / 2f - 3f
+                        val cx = CARD_LEFT + 6f + radius; val cy = (top + bottom) / 2f
+                        paint.apply { color = Color.WHITE; style = Paint.Style.FILL }
+                        canvas.drawCircle(cx, cy, radius, paint)
+                        paint.apply { color = RADAR_RED; style = Paint.Style.STROKE; strokeWidth = 3.5f }
+                        canvas.drawCircle(cx, cy, radius - 1.75f, paint)
+                        paint.apply { style = Paint.Style.FILL; textAlign = Paint.Align.CENTER }
+                        text("$limit", cx, cy + 4.5f, if (limit >= 100) 11f else 13f, Color.BLACK)
+                        paint.textAlign = Paint.Align.LEFT
+                        textLeft = cx + radius + 7f
+                    }
+                    text(fitted("Radar a ${camera.distanceMeters} m", 17f, CARD_RIGHT - textLeft - 8f), textLeft, (top + bottom) / 2f + 6f, 17f)
+                }
             } else if (preview) {
                 val route = requireNotNull(state.route)
-                val summary = if (route.imported && route.maneuvers.isEmpty()) "GPX · %.1f km · seguir trazado".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0) else "PREVIA · %.1f km · %d min".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0, (route.durationSeconds + 59) / 60)
+                val summary = if (route.imported && route.maneuvers.isEmpty()) "GPX · %.1f km · seguir trazado".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0) else "PREVIA · %.1f km · %d min".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0, (route.shownSeconds + 59) / 60)
                 text(fitted(summary, 13f, 460f), 8f, 31f, 13f)
             }
 
@@ -166,6 +189,60 @@ class MapFrameComposer {
      * and out at [exitAngle] (clockwise from straight ahead) with an arrowhead. Without an angle only the
      * entry and the ring are drawn; the exit number is shown as text beside the icon.
      */
+    /**
+     * Turn, fork, exit and merge arrows. The bold stroke is the path to take; a thin stroke is the road
+     * left behind, so "keep right" and "take the exit" do not read as a right-angle turn.
+     */
+    private fun drawTurn(canvas: Canvas, paint: Paint, icon: ManeuverIcon) {
+        val color = paint.color
+        val width = paint.strokeWidth
+        val side = when { icon.angle > 0f -> 1f; icon.angle < 0f -> -1f; else -> 0f }
+        fun towards(x: Float, y: Float, angle: Float, length: Float): PointF {
+            val radians = Math.toRadians(angle.toDouble())
+            return PointF(x + length * kotlin.math.sin(radians).toFloat(), y - length * kotlin.math.cos(radians).toFloat())
+        }
+        fun thin(path: Path) {
+            paint.apply { strokeWidth = 2.5f; this.color = Color.argb(150, 255, 255, 255) }
+            canvas.drawPath(path, paint)
+            paint.apply { strokeWidth = width; this.color = color }
+        }
+        fun arrow(x: Float, y: Float, angle: Float, length: Float) {
+            val tip = towards(x, y, angle, length)
+            val left = towards(tip.x, tip.y, angle + 145f, 7.5f)
+            val right = towards(tip.x, tip.y, angle - 145f, 7.5f)
+            canvas.drawPath(Path().apply { moveTo(x, y); lineTo(tip.x, tip.y); moveTo(left.x, left.y); lineTo(tip.x, tip.y); lineTo(right.x, right.y) }, paint)
+        }
+        when (icon.style) {
+            ManeuverStyle.KEEP -> {
+                // Fork: the branch not taken stays thin.
+                val unused = if (side == 0f) listOf(-40f, 40f) else listOf(-side * 35f)
+                unused.forEach { angle -> towards(0f, 3f, angle, 15f).let { end -> thin(Path().apply { moveTo(0f, 3f); lineTo(end.x, end.y) }) } }
+                canvas.drawLine(0f, 15f, 0f, 3f, paint)
+                arrow(0f, 3f, side * 35f, 17f)
+            }
+            ManeuverStyle.EXIT -> {
+                // Slip road: the main road carries on thin, the exit peels off to its side.
+                if (side != 0f) thin(Path().apply { moveTo(0f, 4f); lineTo(0f, -15f) })
+                canvas.drawLine(0f, 15f, 0f, 4f, paint)
+                arrow(0f, 4f, side * 45f, 16f)
+            }
+            ManeuverStyle.MERGE -> {
+                // Joining road: come in from the opposite side and carry on straight.
+                val from = if (side == 0f) 1f else -side
+                thin(Path().apply { moveTo(0f, 15f); lineTo(0f, 2f) })
+                canvas.drawLine(from * 11f, 15f, 0f, 2f, paint)
+                arrow(0f, 2f, 0f, 17f)
+            }
+            else -> {
+                // A sharp turn bends higher up so its tail does not run back into the stem.
+                val sharp = kotlin.math.abs(icon.angle) > 100f
+                val pivot = if (sharp) -11f else -1f
+                canvas.drawLine(0f, 15f, 0f, pivot, paint)
+                arrow(0f, pivot, icon.angle, if (sharp) 19f else 15f)
+            }
+        }
+    }
+
     private fun drawRoundabout(canvas: Canvas, paint: Paint, exitAngle: Float?) {
         val ring = 9f
         val color = paint.color
@@ -248,6 +325,8 @@ class MapFrameComposer {
         private const val CARD_BOTTOM = 62f
         private const val WARNING_CARD_LEFT = WIDTH - 330f
         private val CARD_COLOR = Color.rgb(22, 128, 84)
+        private val RADAR_RED = Color.rgb(222, 35, 35)
+        private const val RADAR_HEIGHT = 30f
         private const val TRIP_PANEL_WIDTH = 168f
         private const val TRIP_PANEL_HEIGHT = 46
         private const val SPEED_RADIUS = 19f

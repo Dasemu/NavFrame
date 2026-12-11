@@ -15,7 +15,7 @@ android {
         applicationId = "dev.navframe.app"
         minSdk = 26
         targetSdk = 35
-        versionName = "1.0.0"
+        versionName = "1.0.8"
         versionCode = 33
     }
     if (hasReleaseSigning) {
@@ -47,6 +47,7 @@ dependencies {
 }
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+    // Google's Maven Central mirror: repo.maven.apache.org rate-limits CI runners (HTTP 429) for the large android-all jar.
+    systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
     systemProperty("navframe.previewDir", layout.buildDirectory.dir("outputs/preview").get().asFile.absolutePath)
 }

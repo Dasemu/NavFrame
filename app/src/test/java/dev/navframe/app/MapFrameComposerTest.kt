@@ -122,6 +122,30 @@ class MapFrameComposerTest {
         Unit
     }
 
+    @Test fun speedCameraBannerSitsBelowTheManeuverCardWithoutCoveringIt() = runBlocking {
+        val map = Bitmap.createBitmap(480, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(44, 60, 76)) }
+        val route = RouteResult(listOf(GeoPoint(43.36, -5.85), GeoPoint(43.365, -5.845)), emptyList(), 12000, 900)
+        val state = NavigationState(route = route, nextManeuver = Maneuver("Gira a la derecha", 400, 10, 0, 1, 20),
+            distanceToNextManeuverMeters = 400, navigationStatus = NavigationStatus.NAVIGATING, speed = 24f)
+        val composer = MapFrameComposer()
+        val plain = decode(composer.compose(map, PointF(182f, 187f), state, NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
+        val radar = decode(composer.compose(map, PointF(182f, 187f), state.copy(speedCamera = SpeedCameraAlert("n/1", 300, 90)), NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
+        try {
+            fun close(a: Int, b: Int) = kotlin.math.abs(Color.red(a) - Color.red(b)) < 12 && kotlin.math.abs(Color.green(a) - Color.green(b)) < 12
+            var changedCard = 0
+            for (y in 6..62) for (x in 284..474) if (!close(plain.getPixel(x, y), radar.getPixel(x, y))) changedCard++
+            assertEquals("Maneuver card must stay untouched", 0, changedCard)
+            var red = 0
+            for (y in 67..97) for (x in 284..474) { val c = radar.getPixel(x, y); if (Color.red(c) > 170 && Color.green(c) < 90 && Color.blue(c) < 90) red++ }
+            assertTrue("Banner draws the red speed-limit ring and border", red > 150)
+            assertTrue("Map stays visible beside the banner", close(radar.getPixel(180, 80), plain.getPixel(180, 80)))
+            assertTrue("Map stays visible below the banner", close(radar.getPixel(470, 110), plain.getPixel(470, 110)))
+            val directory = java.io.File(requireNotNull(System.getProperty("navframe.previewDir"))).apply { mkdirs() }
+            java.io.File(directory, "speed-camera.png").outputStream().use { radar.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        } finally { plain.recycle(); radar.recycle(); map.recycle() }
+        Unit
+    }
+
     @Test fun roundaboutShowsExitNumberAndDirection() = runBlocking {
         val map = Bitmap.createBitmap(480, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(44, 60, 76)) }
         // Heading north into the roundabout, leaving west: third exit, about 90° to the left.
@@ -138,6 +162,33 @@ class MapFrameComposerTest {
             val directory = java.io.File(requireNotNull(System.getProperty("navframe.previewDir"))).apply { mkdirs() }
             java.io.File(directory, "roundabout.png").outputStream().use { decoded.compress(Bitmap.CompressFormat.PNG, 100, it) }
         } finally { decoded.recycle(); map.recycle() }
+        Unit
+    }
+    @Test fun forksExitsAndMergesDoNotDrawTheRightTurnArrow() = runBlocking {
+        val map = Bitmap.createBitmap(480, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(44, 60, 76)) }
+        val geometry = listOf(GeoPoint(43.360, -5.850), GeoPoint(43.361, -5.850), GeoPoint(43.362, -5.850))
+        // Turn right, slight right, sharp right, keep right, keep left, keep straight, exit right, ramp left, merge right, continue.
+        val types = listOf(10, 9, 11, 23, 24, 22, 20, 19, 37, 8)
+        val icons = types.map { type ->
+            // No shape indices: each icon is drawn at its type's nominal angle.
+            val maneuver = Maneuver("Maniobra $type", 100, type)
+            val state = NavigationState(route = RouteResult(geometry, listOf(maneuver), 200, 20), nextManeuver = maneuver,
+                distanceToNextManeuverMeters = 300, navigationStatus = NavigationStatus.NAVIGATING)
+            val decoded = decode(MapFrameComposer().compose(map, PointF(182f, 187f), state, NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
+            try { Bitmap.createBitmap(decoded, 290, 10, 50, 50) } finally { decoded.recycle() }
+        }
+        try {
+            fun white(icon: Bitmap) = (0 until 50).flatMap { y -> (0 until 50).map { x -> icon.getPixel(x, y) } }
+                .map { Color.red(it) > 200 && Color.green(it) > 200 && Color.blue(it) > 200 }
+            fun differing(a: Bitmap, b: Bitmap) = white(a).zip(white(b)).count { (p, q) -> p != q }
+            val right = icons[0]
+            for (index in 1 until icons.size) assertTrue("type ${types[index]} must not look like a right turn", differing(right, icons[index]) > 40)
+            val sheet = Bitmap.createBitmap(50 * icons.size, 50, Bitmap.Config.ARGB_8888)
+            Canvas(sheet).apply { icons.forEachIndexed { index, icon -> drawBitmap(icon, index * 50f, 0f, null) } }
+            val directory = java.io.File(requireNotNull(System.getProperty("navframe.previewDir"))).apply { mkdirs() }
+            java.io.File(directory, "maneuver_icons.png").outputStream().use { sheet.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            sheet.recycle()
+        } finally { icons.forEach(Bitmap::recycle); map.recycle() }
         Unit
     }
 }

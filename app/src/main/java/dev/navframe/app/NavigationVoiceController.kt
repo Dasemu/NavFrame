@@ -93,7 +93,7 @@ internal class NavigationVoiceController(context: Context) {
         configure(selected)
     }
 
-    fun speakCameraAlert(distance: Int) { speakAlert(language.camera(distance)) }
+    fun speakCameraAlert(distance: Int, maxSpeedKmh: Int? = null) { speakAlert(language.camera(distance, maxSpeedKmh)) }
 
     fun setEnabled(enabled: Boolean) {
         mutableEnabled.value = enabled

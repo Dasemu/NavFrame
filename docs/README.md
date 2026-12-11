@@ -14,9 +14,11 @@
 - [Offline maps and regional packages](OFFLINE.md)
 - [On-demand worldwide region build and publication](GLOBAL_OFFLINE.md)
 - [Offline POI catalogs](POIS.md)
+- [Fuel stations: official prices and OSM fallback](FUEL.md)
 - [Historical regional maps/POI rollout plan](REGIONAL_MAPS_PLAN.md)
 - [Routing and guidance limits](ROUTING.md)
 - [Explicit geocoding and Nominatim policy](GEOCODING.md)
+- [Pre-ride weather warning along the route](WEATHER.md)
 - [MapLibre Native research](MAPLIBRE_RESEARCH.md)
 - [OsmAnd licensing and UX research](OSMAND_RESEARCH.md)
 

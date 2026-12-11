@@ -48,7 +48,11 @@ data class RouteResult(
     val guidanceLanguage: String = "es-ES",
     /** Imported geometry has no verified road maneuvers or travel-time estimate. */
     val imported: Boolean = false,
+    /** The rider's personal travel time for this route, when the app has one; else [durationSeconds]. */
+    val personalSeconds: Int? = null,
 )
+/** Travel time to show the rider: the personal estimate when there is one, else the router's. */
+val RouteResult.shownSeconds: Int get() = personalSeconds ?: durationSeconds
 enum class RouteProfile { FASTEST, AVOID_MOTORWAYS, TOURING, AVOID_UNPAVED }
 /** Preferences, not guarantees or legal/surface certification. Presets combine with explicit flags. */
 data class RouteOptions(
@@ -90,4 +94,6 @@ data class NavigationState(
     val etaEpochMillis: Long? = null,
     val navigationStatus: NavigationStatus = NavigationStatus.IDLE,
     val accuracyMeters: Float? = null,
+    /** Fixed speed camera ahead, shown as a banner on the HUD while it is approached. */
+    val speedCamera: SpeedCameraAlert? = null,
 )

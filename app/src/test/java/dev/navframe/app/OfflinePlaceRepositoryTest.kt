@@ -74,6 +74,14 @@ class OfflinePlaceRepositoryTest {
         Unit
     }
 
+    @Test fun bundledSchemaOneCamerasLoadWithoutSpeedLimit() = runBlocking {
+        val cameras = OfflinePlaceRepository(context).speedCameras(GeoPoint(43.5225, -5.619))
+        val camera = cameras.first { it.id == "n/11203254732" }
+        assertEquals("290", camera.direction)
+        assertNull(camera.maxSpeedKmh)
+        Unit
+    }
+
     @Test fun corruptPrivateCatalogIsReplacedByVerifiedBundledCatalog() = runBlocking {
         val repo = OfflinePlaceRepository(context)
         repo.install()

@@ -25,9 +25,66 @@ data class GuidanceConfig(
 /** Raw imported traces carry no travel time; road-routed imports keep the server's estimate. */
 val RouteResult.hasEta: Boolean get() = !imported || durationSeconds > 0
 
+/**
+ * How the rider's real pace compares with the router's travel-time estimate, learned while riding.
+ * [factor] multiplies the router's remaining time: below 1 the rider is faster than the estimate.
+ * Recent riding weighs more (decay over [memorySeconds] of expected travel), and the factor starts
+ * at 1 and only moves fully to the observed ratio after [warmupSeconds] of expected travel.
+ * Pass the same instance to the tracker of a recalculated route so the trip keeps what it learned.
+ */
+class RidePace(
+    private val warmupSeconds: Double = 180.0,
+    private val memorySeconds: Double = 900.0,
+    private val minFactor: Double = 0.4,
+    private val maxFactor: Double = 1.6,
+) {
+    init { require(warmupSeconds > 0 && memorySeconds > 0 && minFactor > 0 && maxFactor >= minFactor) }
+    private var actual = 0.0
+    private var expected = 0.0
+    private var observedExpected = 0.0
+    private val tripRouter = DoubleArray(PaceBands.COUNT)
+    private val tripActual = DoubleArray(PaceBands.COUNT)
+    /** Router seconds per [PaceBands] band ridden on this trip, for the rider's profile. */
+    val tripRouterSeconds: DoubleArray get() = tripRouter.copyOf()
+    /** Real seconds per band on this trip; long stops are left out. */
+    val tripActualSeconds: DoubleArray get() = tripActual.copyOf()
+    /** Real riding time of the whole trip, long stops left out. */
+    val tripSeconds: Double get() = tripActual.sum()
+    /** Record a stretch on the router's own time (not the personal estimate) for the profile. */
+    fun recordTrip(band: Int, routerSeconds: Double, actualSeconds: Double) {
+        if (band !in 0 until PaceBands.COUNT || !routerSeconds.isFinite() || !actualSeconds.isFinite() || routerSeconds < 0 || actualSeconds < 0) return
+        tripRouter[band] += routerSeconds
+        tripActual[band] += actualSeconds
+    }
+    /** [expectedSeconds]: router time for the stretch just ridden; [actualSeconds]: time it really took. */
+    fun observe(expectedSeconds: Double, actualSeconds: Double) {
+        if (!expectedSeconds.isFinite() || !actualSeconds.isFinite() || expectedSeconds < 0 || actualSeconds < 0) return
+        val decay = exp(-expectedSeconds / memorySeconds)
+        actual = actual * decay + actualSeconds
+        expected = expected * decay + expectedSeconds
+        observedExpected += expectedSeconds
+    }
+    val factor: Double get() {
+        if (expected <= 0.0) return 1.0
+        val ratio = (actual / expected).coerceIn(minFactor, maxFactor)
+        val weight = (observedExpected / warmupSeconds).coerceAtMost(1.0)
+        return 1.0 + (ratio - 1.0) * weight
+    }
+}
+
 /** Stateful projection/progress for one route. Create another tracker when replacing the route. */
-class RouteGuidanceTracker(private val route: RouteResult, private val config: GuidanceConfig = GuidanceConfig()) {
-    private val line = RouteLine(route)
+class RouteGuidanceTracker(
+    private val route: RouteResult,
+    private val config: GuidanceConfig = GuidanceConfig(),
+    /** Pace learned so far on this trip; shared across recalculated routes. */
+    val pace: RidePace = RidePace(),
+    /** The rider's personal time for this route; the in-trip pace corrects on top of it. */
+    estimate: RouteEstimate = RouteEstimate.NEUTRAL,
+) {
+    private val line = RouteLine(route, estimate)
+    private var paceProgress: Double? = null
+    private var paceNow = 0L
+    private var stillMs = 0L
     private var progress = 0.0
     /** Metres reached along the route; frozen while off route. */
     val progressMeters: Double get() = progress
@@ -125,7 +182,31 @@ class RouteGuidanceTracker(private val route: RouteResult, private val config: G
         arrived = arrival.observe(close, distinct, nowMs, config.arrivalFixes, config.arrivalDurationMs)
         if (arrived) return remember(base.copy(speed = 0f, remainingDistanceMeters = 0,
             etaEpochMillis = if (!route.hasEta) null else epochMs, navigationStatus = NavigationStatus.ARRIVED))
-        return remember(line.guidedState(base, progress, epochMs))
+        observePace(base.speed, nowMs)
+        return remember(line.guidedState(base, progress, epochMs, pace.factor))
+    }
+
+    /** Compare real time with the router's time between on-route fixes; gaps and long stops are skipped. */
+    private fun observePace(speed: Float, nowMs: Long) {
+        val from = paceProgress
+        val elapsedMs = nowMs - paceNow
+        paceProgress = progress
+        paceNow = nowMs
+        if (route.durationSeconds <= 0 || from == null || elapsedMs !in 0..config.maxFixAgeMs) { stillMs = 0; return }
+        val expected = line.personalSecondsAt(progress) - line.personalSecondsAt(from)
+        val router = line.expectedSecondsAt(progress) - line.expectedSecondsAt(from)
+        val band = line.bandAt(progress)
+        if (speed < STILL_SPEED_MPS) { stillMs += elapsedMs; pace.observe(expected, 0.0); pace.recordTrip(band, router, 0.0); return }
+        // A traffic light is part of the ride; a stop for fuel or a photo is not.
+        val stop = if (stillMs > MAX_COUNTED_STOP_MS) 0L else stillMs
+        stillMs = 0
+        pace.observe(expected, (elapsedMs + stop) / 1000.0)
+        pace.recordTrip(band, router, (elapsedMs + stop) / 1000.0)
+    }
+
+    private companion object {
+        const val STILL_SPEED_MPS = 1.0f
+        const val MAX_COUNTED_STOP_MS = 120_000L
     }
 }
 
@@ -165,6 +246,13 @@ class RouteDemo(private val route: RouteResult, private val speedMetersPerSecond
     }
 }
 
+/** Valhalla RoundaboutEnter. A maneuver this close before it is announced as the roundabout (or after its exit, dropped). */
+private const val ROUNDABOUT_ENTER_TYPE = 26
+private const val ROUNDABOUT_APPROACH_METERS = 60.0
+/** Valhalla RoundaboutExit, and the bear/keep types that right after it only mark a carriageway split. */
+private const val ROUNDABOUT_EXIT_TYPE = 27
+private val CARRIAGEWAY_SPLIT_TYPES = setOf(9, 16, 22, 23, 24)
+
 enum class ManeuverDirection { LEFT, RIGHT, STRAIGHT, UTURN, ROUNDABOUT, ARRIVAL, UNKNOWN }
 
 /**
@@ -200,6 +288,69 @@ fun maneuverDirection(type: Int?): ManeuverDirection = when (type) {
     else -> ManeuverDirection.UNKNOWN
 }
 
+/** How a maneuver is taken, refining [ManeuverDirection] so the HUD does not draw every fork or exit as a 90° turn. */
+enum class ManeuverStyle { TURN, SLIGHT, SHARP, KEEP, EXIT, MERGE }
+
+/** Valhalla type to icon style: slight/sharp turns, forks (stay), ramps/exits and merges keep their own shape. */
+fun maneuverStyle(type: Int?): ManeuverStyle = when (type) {
+    9, 16 -> ManeuverStyle.SLIGHT
+    11, 14 -> ManeuverStyle.SHARP
+    22, 23, 24 -> ManeuverStyle.KEEP
+    17, 18, 19, 20, 21 -> ManeuverStyle.EXIT
+    25, 37, 38 -> ManeuverStyle.MERGE
+    else -> ManeuverStyle.TURN
+}
+
+/** What the HUD draws for a maneuver; [angle] is the turn in degrees clockwise from straight ahead. */
+data class ManeuverIcon(val direction: ManeuverDirection, val style: ManeuverStyle, val angle: Float)
+
+/**
+ * Icon for [maneuver]. Plain turns (slight, normal, sharp) are drawn at the angle the route geometry
+ * actually takes at the junction, so a 30° bend that Valhalla labels "turn right" does not look like a
+ * right angle. The geometry only adjusts the angle: the side always comes from the maneuver type.
+ */
+fun maneuverIcon(route: RouteResult?, maneuver: Maneuver?): ManeuverIcon {
+    val direction = maneuverDirection(maneuver?.type)
+    val style = maneuverStyle(maneuver?.type)
+    val sign = when (direction) { ManeuverDirection.RIGHT -> 1f; ManeuverDirection.LEFT -> -1f; else -> return ManeuverIcon(direction, style, 0f) }
+    val nominal = when (style) { ManeuverStyle.SLIGHT -> 45f; ManeuverStyle.SHARP -> 135f; ManeuverStyle.TURN -> 90f; else -> 45f }
+    if (style !in setOf(ManeuverStyle.TURN, ManeuverStyle.SLIGHT, ManeuverStyle.SHARP)) return ManeuverIcon(direction, style, sign * nominal)
+    val measured = if (route != null && maneuver != null) maneuverTurnAngle(route, maneuver) else null
+    // Valhalla's "bear right/left" (es-ES "Siga por la derecha") is often a carriageway split or
+    // re-merge where the road barely bends: below the smallest slight angle, draw it as a fork.
+    if (style == ManeuverStyle.SLIGHT && measured != null && abs(measured) < SLIGHT_AS_FORK_DEGREES) return ManeuverIcon(direction, ManeuverStyle.KEEP, sign * nominal)
+    // Each type keeps a plausible range, so a short or noisy shape cannot turn "slight" into a right angle.
+    val range = when (style) { ManeuverStyle.SLIGHT -> 25f..60f; ManeuverStyle.SHARP -> 110f..155f; else -> 30f..135f }
+    val magnitude = measured?.takeIf { it * sign > 0 }?.let { abs(it).coerceIn(range) } ?: nominal
+    return ManeuverIcon(direction, style, sign * magnitude)
+}
+private const val SLIGHT_AS_FORK_DEGREES = 25f
+
+/**
+ * Turn at the start of [maneuver] from the route geometry, in degrees clockwise from straight ahead
+ * (-180..180): the heading over the [spanMeters] before the junction versus the [spanMeters] after it.
+ * Null when the geometry cannot tell.
+ */
+fun maneuverTurnAngle(route: RouteResult, maneuver: Maneuver, spanMeters: Double = 25.0): Float? {
+    val at = maneuver.beginShapeIndex ?: return null
+    val points = route.geometry
+    if (at < 1 || at >= points.lastIndex) return null
+    val junction = points[at]
+    var before = at - 1
+    while (before > 0 && earthDistance(points[before], junction) < spanMeters) before--
+    var after = at + 1
+    while (after < points.lastIndex && earthDistance(junction, points[after]) < spanMeters) after++
+    val inbound = initialBearing(points[before], junction) ?: return null
+    val outbound = initialBearing(junction, points[after]) ?: return null
+    return (((outbound - inbound) % 360 + 540) % 360 - 180).toFloat()
+}
+private fun initialBearing(a: GeoPoint, b: GeoPoint): Double? {
+    if (a == b) return null
+    val lon = Math.toRadians(wrappedLongitude(b.longitude - a.longitude))
+    val latA = Math.toRadians(a.latitude); val latB = Math.toRadians(b.latitude)
+    return Math.toDegrees(atan2(sin(lon) * cos(latB), cos(latA) * sin(latB) - sin(latA) * cos(latB) * cos(lon)))
+}
+
 private class SustainedFixes {
     private var since: Long? = null
     private var count = 0
@@ -216,10 +367,16 @@ private class SustainedFixes {
     fun reset() { since = null; count = 0; confirmed = false }
 }
 
-private class RouteLine(private val route: RouteResult) {
+private class RouteLine(private val route: RouteResult, private val estimate: RouteEstimate = RouteEstimate.NEUTRAL) {
     val cumulative: DoubleArray
     val total: Double
     private val indexed: List<Pair<Maneuver, Double>>
+    /** Router travel time from the start to each geometry point, spread by each maneuver's own time. */
+    private val expectedSeconds: DoubleArray
+    /** The same, with the rider's personal factor for each segment's speed band. */
+    private val personalSeconds: DoubleArray
+    /** [PaceBands] band of the segment ending at each geometry index. */
+    private val bands: IntArray
     init {
         require(route.geometry.size >= 2 && route.geometry.all(::validPoint)) { "Invalid guidance geometry" }
         cumulative = DoubleArray(route.geometry.size)
@@ -232,8 +389,56 @@ private class RouteLine(private val route: RouteResult) {
             val end = maneuver.endShapeIndex ?: return@mapNotNull null
             require(begin in route.geometry.indices && end in begin until route.geometry.size) { "Invalid guidance maneuver index" }
             if (maneuver.type != null && maneuver.type in 1..3) null else maneuver to cumulative[begin]
-        }.sortedBy { it.second }
+        }.sortedBy { it.second }.let { all ->
+            // Leaving a roundabout onto a dual carriageway, Valhalla adds a bear/keep where the road
+            // splits ("Siga por la derecha"); the other branch is the oncoming carriageway, so drop it.
+            all.filterIndexed { i, (maneuver, at) ->
+                val previous = all.getOrNull(i - 1)
+                !(maneuver.type in CARRIAGEWAY_SPLIT_TYPES && previous != null &&
+                    previous.first.type == ROUNDABOUT_EXIT_TYPE && at - previous.second <= ROUNDABOUT_APPROACH_METERS)
+            }
+        }
+        expectedSeconds = expectedTimeProfile()
+        bands = IntArray(route.geometry.size)
+        personalSeconds = DoubleArray(route.geometry.size)
+        for (i in 1 until route.geometry.size) {
+            val length = cumulative[i] - cumulative[i - 1]
+            val seconds = expectedSeconds[i] - expectedSeconds[i - 1]
+            bands[i] = if (seconds > 0) PaceBands.of(length / seconds * 3.6) else bands[i - 1]
+            personalSeconds[i] = personalSeconds[i - 1] + seconds * estimate.factor(bands[i])
+        }
     }
+    private fun expectedTimeProfile(): DoubleArray {
+        val n = route.geometry.size
+        // Seconds per metre for each segment ending at index i; NaN where no maneuver covers it.
+        val rate = DoubleArray(n) { Double.NaN }
+        for (maneuver in route.maneuvers) {
+            val begin = maneuver.beginShapeIndex ?: continue
+            val end = maneuver.endShapeIndex ?: continue
+            val length = cumulative[end] - cumulative[begin]
+            if (end <= begin || length <= 0 || maneuver.durationSeconds <= 0) continue
+            for (i in begin + 1..end) rate[i] = maneuver.durationSeconds / length
+        }
+        val profile = DoubleArray(n)
+        val average = route.durationSeconds / total
+        for (i in 1 until n) profile[i] = profile[i - 1] + (cumulative[i] - cumulative[i - 1]) * rate[i].takeUnless { it.isNaN() }.let { it ?: average }
+        // Keep the summary's total, which also counts turn costs the maneuvers may round away.
+        val scale = if (profile.last() > 0) route.durationSeconds / profile.last() else 0.0
+        for (i in profile.indices) profile[i] *= scale
+        return profile
+    }
+    private fun segmentAt(progress: Double): Int =
+        (1 until cumulative.size).firstOrNull { cumulative[it] >= progress } ?: cumulative.lastIndex
+    private fun interpolate(profile: DoubleArray, progress: Double): Double {
+        val at = progress.coerceIn(0.0, total)
+        val end = segmentAt(at)
+        val segment = cumulative[end] - cumulative[end - 1]
+        val fraction = if (segment <= 0) 1.0 else (at - cumulative[end - 1]) / segment
+        return profile[end - 1] + (profile[end] - profile[end - 1]) * fraction
+    }
+    fun expectedSecondsAt(progress: Double): Double = interpolate(expectedSeconds, progress)
+    fun personalSecondsAt(progress: Double): Double = interpolate(personalSeconds, progress)
+    fun bandAt(progress: Double): Int = bands[segmentAt(progress.coerceIn(0.0, total))]
     data class Projection(val distance: Double, val local: Double?, val localDistance: Double)
     fun project(point: GeoPoint, previous: Double, forwardAllowance: Double): Projection {
         var nearestDistance = Double.POSITIVE_INFINITY
@@ -271,10 +476,17 @@ private class RouteLine(private val route: RouteResult) {
         }
         return Projection(nearestDistance, localProgress, localDistance)
     }
-    fun guidedState(base: NavigationState, progress: Double, epochMs: Long): NavigationState {
-        val next = indexed.firstOrNull { (_, at) -> at + 5 >= progress }
+    fun guidedState(base: NavigationState, progress: Double, epochMs: Long, paceFactor: Double = 1.0): NavigationState {
+        val nextIndex = indexed.indexOfFirst { (_, at) -> at + 5 >= progress }
+        var next = indexed.getOrNull(nextIndex)
+        // Valhalla often puts a short bear/turn on the slip road just before a roundabout. Announce
+        // the roundabout itself from the start, not a stray turn that only switches on entry.
+        val following = indexed.getOrNull(nextIndex + 1)
+        if (next != null && following != null && following.first.type == ROUNDABOUT_ENTER_TYPE &&
+            maneuverDirection(next.first.type) !in setOf(ManeuverDirection.ROUNDABOUT, ManeuverDirection.UTURN, ManeuverDirection.ARRIVAL) &&
+            following.second - next.second <= ROUNDABOUT_APPROACH_METERS) next = following
         val remaining = (total - progress).coerceAtLeast(0.0)
-        val etaMs = (route.durationSeconds * 1000.0 * remaining / total).roundToLong()
+        val etaMs = ((personalSeconds.last() - personalSecondsAt(progress)).coerceAtLeast(0.0) * paceFactor * 1000.0).roundToLong()
         return base.copy(nextManeuver = next?.first,
             distanceToNextManeuverMeters = next?.let { (it.second - progress).coerceAtLeast(0.0).roundToInt() },
             remainingDistanceMeters = remaining.roundToInt(), etaEpochMillis = if (!route.hasEta) null else saturatedAdd(epochMs, etaMs),
@@ -297,7 +509,7 @@ private class RouteLine(private val route: RouteResult) {
         return position to bearing
     }
 }
-private fun validPoint(point: GeoPoint) = point.latitude.isFinite() && point.longitude.isFinite() &&
+internal fun validPoint(point: GeoPoint) = point.latitude.isFinite() && point.longitude.isFinite() &&
     point.latitude in -90.0..90.0 && point.longitude in -180.0..180.0
 private fun wrappedLongitude(value: Double): Double = ((value + 180) % 360 + 360) % 360 - 180
 /** Farther than this from an imported route's first point, a road leg to it is prepended on start. */
@@ -351,7 +563,7 @@ fun rejoinRemainder(route: RouteResult, position: GeoPoint, fromMeters: Double, 
         durationSeconds = (route.durationSeconds * share).roundToInt(),
     )
 }
-private fun earthDistance(a: GeoPoint, b: GeoPoint): Double {
+internal fun earthDistance(a: GeoPoint, b: GeoPoint): Double {
     val lat1 = Math.toRadians(a.latitude); val lat2 = Math.toRadians(b.latitude)
     val dlat = lat2 - lat1; val dlon = Math.toRadians(wrappedLongitude(b.longitude - a.longitude))
     val square = sin(dlat / 2).pow(2) + cos(lat1) * cos(lat2) * sin(dlon / 2).pow(2)

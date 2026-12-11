@@ -21,6 +21,8 @@ class TftService : Service() {
     private var preparedGeneration = 0L
     internal var routingEngineFactory: (String) -> RoutingEngine = { ValhallaRoutingEngine(it, "dev.navframe.app/${BuildConfig.VERSION_NAME}", language = { NavigationVoicePreferences.language(this).tag }) }
     internal var mapRenderOverride: (suspend (NavigationState, NavigationMode) -> TftFrame)? = null
+    internal var weatherFetcher: suspend (String) -> String = { OpenMeteoClient().get(it) }
+    private var weatherJob: Job? = null
     private var routePlan: RoutePlan? = null
     private var preparedDestinationDirty = false
     private var shownRoute: RoutePlan? = null
@@ -68,10 +70,12 @@ class TftService : Service() {
     private val speedCameraAlerts = SpeedCameraAlertEngine()
     private val speedCameraRepository by lazy { OfflinePlaceRepository(applicationContext) }
     private var cameraJob: Job? = null
-    private var radarAlertExpiryJob: Job? = null
     private var cameraCheckAt = 0L
     private val mutableRadarAlert = MutableStateFlow<String?>(null)
     val radarAlert = mutableRadarAlert.asStateFlow()
+    private val mutableRouteWeather = MutableStateFlow<String?>(null)
+    /** Pre-ride weather summary for the prepared route; null while hidden or switched off. */
+    val routeWeather = mutableRouteWeather.asStateFlow()
     private val mutableVoiceEnabled = MutableStateFlow(true)
     val voiceEnabled = mutableVoiceEnabled.asStateFlow()
     private val mutableVoiceStatus = MutableStateFlow("Voz: preparando motor español")
@@ -82,6 +86,13 @@ class TftService : Service() {
     val mapDiagnostic = mutableMapDiagnostic.asStateFlow()
     private var lastMapFailureDiagnostic = "sin fallo registrado"
     private val mapDiagnosticHistory by lazy { MapDiagnosticHistory(applicationContext) }
+    private val riderProfileStore by lazy { RiderProfileStore(applicationContext) }
+    private var riderProfile = RiderProfile()
+    /** One writer at a time, in order, so a clear never races an earlier save. */
+    private val profileIo = Dispatchers.IO.limitedParallelism(1)
+    /** The guided trip being learned from; its pace is shared by every recalculated route. */
+    private class TripLearning(val route: RouteResult, val dayPart: DayPart, val pace: RidePace, var rerouted: Boolean = false)
+    private var tripLearning: TripLearning? = null
     private var mapHistoryWriteFailed = false
     private var mapRenderStarted = 0L
     private var mapRenderStage = MapRenderStage.INITIALIZE
@@ -121,6 +132,11 @@ class TftService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        scope.launch {
+            val loaded = withContext(profileIo) { riderProfileStore.load() }
+            // A trip learned before the file was read is kept rather than overwritten.
+            if (riderProfile.learnedSeconds == 0.0 && riderProfile.tripCount == 0) riderProfile = loaded
+        }
         mutableInterval.value = getSharedPreferences("tft", MODE_PRIVATE).getLong("interval_ms", 1_000).coerceIn(500, 3_000)
         tftZoomOffset = TftCameraPolicy.stepOffset(getSharedPreferences("tft_camera", MODE_PRIVATE).getFloat("zoom_offset", 0f).toDouble(), 0)
         voice = NavigationVoiceController(this).also { controller ->
@@ -133,11 +149,21 @@ class TftService : Service() {
     fun setVoiceLanguage(selection: String) { NavigationVoicePreferences.save(this, selection); voice?.languageChanged() }
     fun speakNavigationAlert(text: String) { voice?.speakAlert(text) }
 
+    private fun radarsEnabled() = getSharedPreferences("navigation_alerts", MODE_PRIVATE).getBoolean("radars_enabled", RADARS_DEFAULT)
+
+    /** Live distance to the announced camera; the HUD banner and the phone banner follow it until it is passed. */
+    private fun trackSpeedCamera(state: NavigationState, now: Long): SpeedCameraAlert? {
+        val fix = lastGpsFix
+        val alert = if (fix == null || state.navigationStatus != NavigationStatus.NAVIGATING) null else speedCameraAlerts.track(fix, now, now - lastGpsElapsed)
+        val label = alert?.label
+        if (mutableRadarAlert.value != label) mutableRadarAlert.value = label
+        return alert
+    }
+
     private fun checkSpeedCameras(state: NavigationState, now: Long) {
-        if (!getSharedPreferences("navigation_alerts", MODE_PRIVATE).getBoolean("radars_enabled", false) ||
+        if (!radarsEnabled() ||
             shownRoute?.demo != false || routePreview || state.navigationStatus != NavigationStatus.NAVIGATING || state.route == null) {
             cameraJob?.cancel(); cameraJob = null
-            radarAlertExpiryJob?.cancel(); radarAlertExpiryJob = null
             speedCameraAlerts.reset(); mutableRadarAlert.value = null
             return
         }
@@ -153,16 +179,10 @@ class TftService : Service() {
                 ensureActive()
                 if (epoch != navigationEpoch || latestNavigationState.route !== route ||
                     latestNavigationState.navigationStatus != NavigationStatus.NAVIGATING ||
-                    !getSharedPreferences("navigation_alerts", MODE_PRIVATE).getBoolean("radars_enabled", false)) return@launch
+                    !radarsEnabled()) return@launch
                 val elapsed = SystemClock.elapsedRealtime()
                 speedCameraAlerts.update(fix, cameras, elapsed, elapsed - fixElapsed, route)?.let { alert ->
-                    mutableRadarAlert.value = alert.label
-                    radarAlertExpiryJob?.cancel()
-                    radarAlertExpiryJob = scope.launch {
-                        delay(5_000)
-                        mutableRadarAlert.value = null
-                    }
-                    voice?.speakCameraAlert(alert.distanceMeters)
+                    voice?.speakCameraAlert(alert.distanceMeters, alert.maxSpeedKmh)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) { android.util.Log.w("NavFrame", "RADAR_LOOKUP_FAILED type=${error.javaClass.simpleName}") }
@@ -325,7 +345,6 @@ class TftService : Service() {
     private fun clearNavigation() {
         voice?.reset()
         cameraJob?.cancel(); cameraJob = null; cameraCheckAt = 0L
-        radarAlertExpiryJob?.cancel(); radarAlertExpiryJob = null
         speedCameraAlerts.reset(); mutableRadarAlert.value = null
         previewJob?.cancel(); previewJob = null
         if (rerouteJob?.isActive == true) reroutePolicy.markFinished(SystemClock.elapsedRealtime())
@@ -351,6 +370,7 @@ class TftService : Service() {
         shownRoute = null
         routePlan = null
         mutableRouteInfo.value = "Ruta detenida"
+        finishTrip(arrived = false)
         guidance = null
         routeDemo = null
         clearNavigation()
@@ -371,6 +391,7 @@ class TftService : Service() {
             cancelRouteRequest()
             shownRoute = null
             routePlan = null
+            finishTrip(arrived = false)
             guidance = null
             routeDemo = null
             mutableRouteInfo.value = "Sin ruta · cambio de modo"
@@ -418,6 +439,7 @@ class TftService : Service() {
             cancelRouteRequest()
             shownRoute = null
             routePlan = null
+            finishTrip(arrived = false)
             guidance = null
             routeDemo = null
             mutableRouteInfo.value = "Sin ruta · cambio de modo"
@@ -470,8 +492,9 @@ class TftService : Service() {
                             state = state.copy(speed = 0f, bearing = Float.NaN, navigationStatus = NavigationStatus.GPS_LOST, accuracyMeters = null)
                         }
                         state = withRoute(state, false).copy(bearing = provider.currentBearing)
-                        latestNavigationState = state
                         checkSpeedCameras(state, now)
+                        state = state.copy(speedCamera = trackSpeedCamera(state, now))
+                        latestNavigationState = state
                         if (state.navigationStatus == NavigationStatus.OFF_ROUTE && reroutePolicy.shouldRequest(state, now)) requestReroute(false)
                         scheduler.offer(state)
                         val ready = scheduler.takeIfDue(now) ?: if (map && ((mapRetryAt > 0 && now >= mapRetryAt) || consumeForcedRedraw())) latestNavigationState else null
@@ -518,9 +541,18 @@ class TftService : Service() {
     /** Prepared requests never clear the active route/tracker; Start/Stop are the explicit swap points. */
     fun invalidateRoutePlan() {
         previewJob?.cancel()
+        weatherJob?.cancel(); weatherJob = null; mutableRouteWeather.value = null
         if (routePreview && shownRoute != null) {
             shownRoute = null
             latestNavigationState = latestNavigationState.copy(route = null, nextManeuver = null, distanceToNextManeuverMeters = null, remainingDistanceMeters = null, etaEpochMillis = null, navigationStatus = NavigationStatus.IDLE)
+            // A preview has no render loop: replace its frame or the TFT keeps showing the discarded route.
+            if (navigationJob?.isActive != true) {
+                val epoch = navigationEpoch
+                scope.launch {
+                    val frame = navigationRenderer.render(NavigationState(), NavigationMode.IDLE, null)
+                    if (epoch == navigationEpoch && shownRoute == null) publishFrame(frame)
+                }
+            }
         }
         preparedGeneration++
         routeJob?.cancel()
@@ -553,11 +585,12 @@ class TftService : Service() {
                 val result = if (via.isEmpty()) engine.calculateRoute(origin, destination, options) else engine.calculateRouteThrough(listOf(origin) + via + destination, options)
                 ensureActive()
                 if (generation != preparedGeneration) return@launch
-                routePlan = RoutePlan(result, origin, demoOrigin, options, via = via)
+                routePlan = RoutePlan(personalized(result), origin, demoOrigin, options, via = via)
                 preparedDestinationDirty = false
                 mutableRouteInfo.value = "Vista previa · ${routeSummary(result)}${if (via.isNotEmpty()) " · ${via.size} ${if (via.size == 1) "parada" else "paradas"}" else ""}${if (demoOrigin) " · simulación" else ""}"
                 if (result.hasUnpaved == true) mutableRouteInfo.value += "\nIncluye tramos sin asfaltar."
                 showPreparedPreview()
+                if (!demoOrigin) checkRouteWeather(result)
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()
                 mutableRouteInfo.value = "Tiempo de espera agotado · solicita la ruta de nuevo."
@@ -613,6 +646,7 @@ class TftService : Service() {
             "GPX por carreteras · %.1f km · %d min\nIndicaciones de giro activas. Si te desvías, vuelve a la ruta: no se recalcula para respetar tus puntos.".format(java.util.Locale.ROOT, imported.route.distanceMeters / 1000.0, (imported.route.durationSeconds + 59) / 60)
         else "Traza GPX · %.1f km · %d puntos\nSigue el trazado: sin indicaciones de giro ni ETA. Revisa el recorrido antes de iniciar.".format(java.util.Locale.ROOT, imported.route.distanceMeters / 1000.0, imported.route.geometry.size)
         if (!hasActiveGuidance()) showPreparedPreview()
+        checkRouteWeather(imported.route)
     }
     /** Join GPX route points, waypoints or a sparse track along roads; a detailed track is followed as is. */
     fun calculateImportedStops(imported: ImportedRoute, onReady: () -> Unit = {}) {
@@ -704,7 +738,10 @@ class TftService : Service() {
         if (!preview && !plan.demo && !hasGuidanceGpsFix()) { mutableRouteInfo.value = "Espera GPS reciente y preciso antes de iniciar guiado"; return }
         shownRoute = plan
         routePreview = preview
-        guidance = RouteGuidanceTracker(plan.route)
+        finishTrip(arrived = false)
+        val dayPart = currentDayPart()
+        guidance = RouteGuidanceTracker(plan.route, estimate = estimateFor(plan.route, dayPart))
+        tripLearning = if (preview || plan.demo) null else TripLearning(plan.route, dayPart, requireNotNull(guidance).pace)
         routeDemo = RouteDemo(plan.route)
         routeDemoStartedMs = SystemClock.elapsedRealtime()
         reroutePolicy.reset()
@@ -720,20 +757,74 @@ class TftService : Service() {
         }
         mutableRouteInfo.value = "${if (preview) "Vista previa" else "Guiado iniciado"} · ${routeSummary(plan.route)}${if (plan.demo) " · simulación" else ""}"
     }
+    /**
+     * One Open-Meteo request per prepared route, when enabled: a few grid-snapped points (~5 km),
+     * never the exact ends. Failures only hide the warning; routing and guidance never wait for it.
+     */
+    private fun checkRouteWeather(route: RouteResult) {
+        weatherJob?.cancel(); mutableRouteWeather.value = null
+        if (!getSharedPreferences("navigation_alerts", MODE_PRIVATE).getBoolean(ROUTE_WEATHER_KEY, true)) return
+        val departure = System.currentTimeMillis()
+        val samples = weatherSamples(route, departure)
+        if (samples.isEmpty()) return
+        val generation = preparedGeneration
+        mutableRouteWeather.value = "Consultando el tiempo en la ruta…"
+        weatherJob = scope.launch {
+            val summary = try {
+                val response = weatherFetcher(buildOpenMeteoUrl(samples, departure))
+                withContext(Dispatchers.Default) {
+                    routeWeatherSummary(routeWeatherAlerts(samples, parseOpenMeteoForecast(response, samples.size), departure), System.currentTimeMillis())
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { "Tiempo en la ruta: previsión no disponible." }
+            if (generation == preparedGeneration) mutableRouteWeather.value = summary
+        }
+    }
     /** Rider-facing distance and time, Spain formatting: "12,4 km · 18 min" or "1 h 05 min". */
     private fun routeSummary(route: RouteResult): String {
         val km = route.distanceMeters / 1000.0
         val distance = if (km >= 10) "%d km".format(Math.round(km)) else "%.1f km".format(java.util.Locale("es", "ES"), km)
-        val minutes = (route.durationSeconds + 59) / 60
+        val minutes = (route.shownSeconds + 59) / 60
         return "$distance · ${if (minutes < 60) "$minutes min" else "%d h %02d min".format(minutes / 60, minutes % 60)}"
+    }
+    fun riderProfileEnabled(): Boolean = getSharedPreferences("rider_profile", MODE_PRIVATE).getBoolean("learn", true)
+    fun setRiderProfileEnabled(enabled: Boolean) { getSharedPreferences("rider_profile", MODE_PRIVATE).edit().putBoolean("learn", enabled).apply() }
+    /** "12 viajes · 3,4 h aprendidas", Spain formatting. */
+    fun riderProfileSummary(): String {
+        val hours = riderProfile.learnedSeconds / 3600
+        if (hours < 0.05) return "Aún sin datos · se aprende al rodar con guiado"
+        return "%d %s guardados · %s h aprendidas".format(riderProfile.tripCount, if (riderProfile.tripCount == 1) "viaje" else "viajes", "%.1f".format(java.util.Locale("es", "ES"), hours))
+    }
+    fun clearRiderProfile() {
+        riderProfile = RiderProfile()
+        tripLearning = null
+        scope.launch(profileIo) { riderProfileStore.clear() }
+    }
+    private fun currentDayPart() = DayPart.of(java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY))
+    private fun estimateFor(route: RouteResult, dayPart: DayPart) =
+        if (riderProfileEnabled() && !route.imported) riderProfile.estimate(route, dayPart) else RouteEstimate.NEUTRAL
+    /** Route with the rider's personal time to show; guidance still reads the router's own times. */
+    private fun personalized(route: RouteResult): RouteResult =
+        if (!riderProfileEnabled() || route.imported || route.durationSeconds <= 0) route
+        else riderProfile.estimate(route, currentDayPart()).seconds.let { if (it == route.durationSeconds) route else route.copy(personalSeconds = it) }
+    /** Add the trip's riding to the profile once, when guidance ends or arrives. */
+    private fun finishTrip(arrived: Boolean) {
+        val trip = tripLearning ?: return
+        tripLearning = null
+        if (!riderProfileEnabled() || trip.pace.tripSeconds < MIN_LEARNED_TRIP_SECONDS) return
+        riderProfile.learn(trip.dayPart, trip.pace.tripRouterSeconds, trip.pace.tripActualSeconds)
+        if (arrived && !trip.rerouted && !trip.route.imported) riderProfile.record(TripRecord(trip.route.geometry.first(), trip.route.geometry.last(),
+            trip.route.distanceMeters, trip.route.durationSeconds, trip.pace.tripSeconds.toInt(), trip.dayPart))
+        val json = riderProfile.toJson()
+        scope.launch(profileIo) { riderProfileStore.save(json) }
     }
     fun stopRoute() {
         cameraJob?.cancel(); cameraJob = null
-        radarAlertExpiryJob?.cancel(); radarAlertExpiryJob = null
         speedCameraAlerts.reset(); mutableRadarAlert.value = null
         previewJob?.cancel()
         rerouteJob?.cancel()
         rerouteJob = null
+        finishTrip(arrived = false)
         guidance = null
         routeDemo = null
         cancelRouteRequest()
@@ -757,6 +848,7 @@ class TftService : Service() {
         val guided = if (demo) state.copy(route = plan.route) else {
             val fix = lastGpsFix ?: return state.copy(route = plan.route, navigationStatus = NavigationStatus.GPS_LOST)
             requireNotNull(guidance).update(fix, SystemClock.elapsedRealtime(), System.currentTimeMillis(), SystemClock.elapsedRealtime() - lastGpsElapsed)
+                .also { if (it.navigationStatus == NavigationStatus.ARRIVED) finishTrip(arrived = true) }
         }
         if (!demo && plan.route.imported) trackImportedProgress(plan, guided)
         return if (rerouteJob?.isActive == true && guided.navigationStatus != NavigationStatus.GPS_LOST) guided.copy(navigationStatus = NavigationStatus.REROUTING, nextManeuver = null, distanceToNextManeuverMeters = null, remainingDistanceMeters = null, etaEpochMillis = null) else guided
@@ -823,12 +915,13 @@ class TftService : Service() {
                     else engine.calculateRouteThrough(listOf(fix.position) + remainingVia + destination, plan.options)
                 ensureActive()
                 if (epoch != navigationEpoch || generation != routeGeneration || shownRoute !== plan) return@launch
-                val replacement = RoutePlan(result, fix.position, false, plan.options, rejoin, via = if (rejoin == null) remainingVia else emptyList())
+                val replacement = RoutePlan(personalized(result), fix.position, false, plan.options, rejoin, via = if (rejoin == null) remainingVia else emptyList())
                 // A new base starts where the rider rejoins: the route has been reached.
                 if (rejoin != null && rejoin !== plan.importedBase) { importedProgressMeters = 0.0; approachDone = true }
                 shownRoute = replacement
                 if (!preparedDestinationDirty && routePlan === plan) routePlan = replacement
-                guidance = RouteGuidanceTracker(result)
+                tripLearning?.rerouted = true
+                guidance = RouteGuidanceTracker(result, pace = guidance?.pace ?: RidePace(), estimate = estimateFor(result, tripLearning?.dayPart ?: currentDayPart()))
                 rerouteFailures = 0
                 mutableRouteInfo.value = "Ruta recalculada · guiado GPS activo"
             } catch (cancelled: CancellationException) {
@@ -1081,7 +1174,7 @@ class TftService : Service() {
     }
 
     override fun onDestroy() {
-        radarAlertExpiryJob?.cancel(); radarAlertExpiryJob = null; mutableRadarAlert.value = null
+        mutableRadarAlert.value = null
         voice?.close(); voice = null
         stopVisibleGps()
         realRequested = false
@@ -1099,7 +1192,12 @@ class TftService : Service() {
         super.onDestroy()
     }
     companion object {
+        const val ROUTE_WEATHER_KEY = "route_weather_enabled"
         private const val ONLINE_RETRY_MS = 30_000L
+        /** Fixed speed-camera alerts are on unless the rider turns them off in settings. */
+        const val RADARS_DEFAULT = true
+        /** Shorter guided rides say too little about the rider's pace to keep. */
+        private const val MIN_LEARNED_TRIP_SECONDS = 120.0
         const val ACTION_REAL = "dev.navframe.CONNECT_REAL"
         const val ACTION_GPS = "dev.navframe.START_GPS"
         const val ACTION_MAP_GPS = "dev.navframe.START_MAP_GPS"

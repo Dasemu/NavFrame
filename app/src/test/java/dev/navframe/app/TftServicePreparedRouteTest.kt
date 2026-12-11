@@ -115,4 +115,27 @@ class TftServicePreparedRouteTest {
             assertEquals(NavigationStatus.NAVIGATING, frames.last().navigationStatus)
         } finally { controller.destroy() }
     }
+    @Test fun discardingPreviewReplacesTheTftFrameThatShowedItsRoute() {
+        val controller = Robolectric.buildService(TftService::class.java).create()
+        val service = controller.get()
+        val route = RouteResult(listOf(GeoPoint(43.36, -5.85), GeoPoint(43.37, -5.85)), emptyList(), 1112, 120)
+        val previewFrame = TftFrame(encodedBytes = byteArrayOf(7), timestampMs = 0)
+        service.routingEngineFactory = { object : RoutingEngine {
+            override suspend fun calculateRoute(origin: GeoPoint, destination: GeoPoint, options: RouteOptions) = route
+            override suspend fun recalculateRoute(origin: GeoPoint, previousRoute: RouteResult, options: RouteOptions) = route
+        } }
+        service.mapRenderOverride = { _, _ -> previewFrame }
+        try {
+            service.calculateRoute(route.geometry.last(), true, "https://example.test/route")
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+            assertSame(previewFrame, service.lastFrame.value)
+            service.selectSearchDestination()
+            // The replacement frame is drawn off the main thread.
+            val deadline = System.currentTimeMillis() + 5_000
+            while (service.lastFrame.value === previewFrame && System.currentTimeMillis() < deadline) { Thread.sleep(20); shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20)) }
+            assertNull(service.navigationState.value.route)
+            assertNotNull(service.lastFrame.value)
+            assertNotSame(previewFrame, service.lastFrame.value)
+        } finally { controller.destroy() }
+    }
 }

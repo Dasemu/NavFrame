@@ -239,4 +239,56 @@ class MainActivityDestinationTest {
     @Test fun mapPointNamesUseSpainFormat() {
         assertEquals("Punto en el mapa (43,36000; -5,85000)", mapPointName(GeoPoint(43.36, -5.85)))
     }
+    @Test fun closingSheetWhileStartWaitsForPreciseGpsCancelsStartAndClearingQueryRemovesRoute() {
+        val activityController = Robolectric.buildActivity(PhoneWithoutGpu::class.java).create()
+        val serviceController = Robolectric.buildService(TftService::class.java).create()
+        val activity = activityController.get()
+        val service = serviceController.get()
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        shadowOf(application).grantPermissions(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION)
+        val manager = application.getSystemService(android.location.LocationManager::class.java)
+        shadowOf(manager).setProviderEnabled(android.location.LocationManager.GPS_PROVIDER, true)
+        fun tick(ms: Long = 100) = shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(ms))
+        fun fix(accuracy: Float) = shadowOf(manager).simulateLocation(android.location.Location(android.location.LocationManager.GPS_PROVIDER).apply {
+            latitude = 43.36; longitude = -5.85; this.accuracy = accuracy
+            time = System.currentTimeMillis(); elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
+        })
+        val destination = GeoPoint(43.37, -5.85)
+        service.routingEngineFactory = { object : RoutingEngine {
+            override suspend fun calculateRoute(origin: GeoPoint, destination: GeoPoint, options: RouteOptions) = RouteResult(listOf(origin, destination), emptyList(), 1112, 120)
+            override suspend fun recalculateRoute(origin: GeoPoint, previousRoute: RouteResult, options: RouteOptions) = previousRoute
+        } }
+        service.mapRenderOverride = { _, _ -> TftFrame(encodedBytes = byteArrayOf(1), timestampMs = 0) }
+        fun field(name: String) = MainActivity::class.java.getDeclaredField(name).apply { isAccessible = true }
+        val action = MainActivity::class.java.declaredClasses.first { it.simpleName == "Action" }
+        val perform = MainActivity::class.java.getDeclaredMethod("perform", action).apply { isAccessible = true }
+        fun routeStarts() = generateSequence { shadowOf(activity).nextStartedService }.count { it.action == TftService.ACTION_ROUTE_GPS }
+        try {
+            field("service").set(activity, service)
+            MainActivity::class.java.getDeclaredMethod("observeService").apply { isAccessible = true }.invoke(activity)
+            service.setPhoneVisible(true); tick()
+            fix(60f); tick() // Fresh enough to route from, too coarse to start guidance.
+            MainActivity::class.java.getDeclaredMethod("chooseDestination", GeoPoint::class.java, String::class.java, String::class.java).apply { isAccessible = true }
+                .invoke(activity, destination, "Destino de prueba", "© OpenStreetMap contributors")
+            tick(500)
+            assertTrue(service.hasPreparedRoute())
+            assertNotNull(service.navigationState.value.route)
+            val loading = field("routeLoading").get(activity) as View
+            assertEquals(View.GONE, loading.visibility)
+
+            perform.invoke(activity, action.enumConstants.first { (it as Enum<*>).name == "ROUTE" })
+            tick()
+            assertEquals(View.VISIBLE, loading.visibility)
+            org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().dismiss(); tick()
+            assertEquals(View.GONE, loading.visibility)
+
+            fix(5f); tick(1000) // A cancelled start must not begin once GPS becomes precise.
+            assertEquals(0, routeStarts())
+            assertFalse(service.hasActiveGuidance())
+
+            (field("searchQuery").get(activity) as EditText).setText(""); tick()
+            assertNull(service.navigationState.value.route)
+            assertFalse(service.hasPreparedRoute())
+        } finally { activityController.destroy(); serviceController.destroy() }
+    }
 }

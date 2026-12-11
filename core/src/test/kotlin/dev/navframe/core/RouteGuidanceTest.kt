@@ -297,6 +297,31 @@ class RouteGuidanceTest {
         assertEquals(NavigationStatus.NAVIGATING, next.navigationStatus)
     }
 
+    @Test fun `short turn just before a roundabout announces the roundabout early`() {
+        // ~0, 445, 489, 600 m along the equator: bear right 44 m before entering the roundabout.
+        val points = listOf(GeoPoint(0.0, 0.0), GeoPoint(0.0, 0.004), GeoPoint(0.0, 0.0044), GeoPoint(0.0, 0.0054))
+        fun withBearing(gap: Int) = RouteResult(points.take(1) + GeoPoint(0.0, 0.0044 - gap / 111_195.0) + points.drop(2), listOf(
+            Maneuver("Start", 0, 1, 0, 1), Maneuver("Bear right", 0, 9, 1, 2),
+            Maneuver("Roundabout", 0, 26, 2, 3, roundaboutExitCount = 3), Maneuver("Arrive", 0, 4, 3, 3)), 600, 60)
+        val near = RouteGuidanceTracker(withBearing(44)).update(fix(lon = 0.001), 0, 0)
+        assertEquals("Roundabout", near.nextManeuver!!.instruction)
+        assertEquals(378, near.distanceToNextManeuverMeters!!)
+        // A turn well before the roundabout is still its own instruction.
+        assertEquals("Bear right", RouteGuidanceTracker(withBearing(200)).update(fix(lon = 0.001), 0, 0).nextManeuver!!.instruction)
+    }
+
+    @Test fun `bear right just after a roundabout exit is a carriageway split and is skipped`() {
+        // Exit at ~111 m, "Siga por la derecha" 30 m later (dropped), next roundabout at ~445 m.
+        val points = listOf(GeoPoint(0.0, 0.0), GeoPoint(0.0, 0.001), GeoPoint(0.0, 0.00127), GeoPoint(0.0, 0.004), GeoPoint(0.0, 0.005))
+        fun route(bearAt: Int) = RouteResult(points.take(2) + GeoPoint(0.0, 0.001 + bearAt / 111_195.0) + points.drop(3), listOf(
+            Maneuver("Start", 0, 1, 0, 1), Maneuver("Exit", 0, 27, 1, 2), Maneuver("Bear right", 0, 9, 2, 3),
+            Maneuver("Roundabout", 0, 26, 3, 4), Maneuver("Arrive", 0, 4, 4, 4)), 556, 60)
+        val afterExit = RouteGuidanceTracker(route(30)).update(fix(lon = 0.00105), 0, 0)
+        assertEquals("Roundabout", afterExit.nextManeuver!!.instruction)
+        // Further from the exit it is a real instruction.
+        assertEquals("Bear right", RouteGuidanceTracker(route(150)).update(fix(lon = 0.00105), 0, 0).nextManeuver!!.instruction)
+    }
+
     @Test fun `maneuver arrows use type rather than translated prose`() {
         assertEquals(ManeuverDirection.LEFT, maneuverDirection(15))
         assertEquals(ManeuverDirection.RIGHT, maneuverDirection(10))
@@ -304,5 +329,88 @@ class RouteGuidanceTest {
         assertEquals(ManeuverDirection.ROUNDABOUT, maneuverDirection(26))
         assertEquals(ManeuverDirection.ARRIVAL, maneuverDirection(6))
         assertEquals(ManeuverDirection.UNKNOWN, maneuverDirection(null))
+    }
+
+    @Test fun `forks exits and merges keep their own icon instead of a right angle turn`() {
+        assertEquals(ManeuverStyle.TURN, maneuverStyle(10))
+        assertEquals(ManeuverStyle.SLIGHT, maneuverStyle(9))
+        assertEquals(ManeuverStyle.SHARP, maneuverStyle(14))
+        assertEquals(ManeuverStyle.KEEP, maneuverStyle(23))
+        assertEquals(ManeuverStyle.KEEP, maneuverStyle(22))
+        assertEquals(ManeuverStyle.EXIT, maneuverStyle(20))
+        assertEquals(ManeuverStyle.EXIT, maneuverStyle(18))
+        assertEquals(ManeuverStyle.MERGE, maneuverStyle(37))
+        val exit = maneuverIcon(null, Maneuver("Toma la salida", 300, 20))
+        assertEquals(ManeuverIcon(ManeuverDirection.RIGHT, ManeuverStyle.EXIT, 45f), exit)
+        assertEquals(ManeuverIcon(ManeuverDirection.LEFT, ManeuverStyle.KEEP, -45f), maneuverIcon(null, Maneuver("Mantente a la izquierda", 300, 24)))
+        assertEquals(ManeuverIcon(ManeuverDirection.STRAIGHT, ManeuverStyle.KEEP, 0f), maneuverIcon(null, Maneuver("Sigue recto", 300, 22)))
+        assertEquals(90f, maneuverIcon(null, Maneuver("Gira a la derecha", 300, 10)).angle)
+        assertEquals(-45f, maneuverIcon(null, Maneuver("Gira ligeramente a la izquierda", 300, 16)).angle)
+    }
+
+    @Test fun `turn icon follows the real junction angle but never the wrong side`() {
+        // Heading north, then bearing about 30 degrees to the right at the junction (index 2).
+        val shallow = RouteResult(listOf(GeoPoint(43.0, -5.0), GeoPoint(43.0003, -5.0), GeoPoint(43.0006, -5.0),
+            GeoPoint(43.00083, -4.99981), GeoPoint(43.00106, -4.99962)),
+            listOf(Maneuver("Gira a la derecha", 60, 10, 2, 4, 5)), 120, 10)
+        val turn = shallow.maneuvers.single()
+        assertEquals(30f, requireNotNull(maneuverTurnAngle(shallow, turn)), 5f)
+        assertEquals(30f, maneuverIcon(shallow, turn).angle, 5f)
+        // A true right angle stays a right angle.
+        val square = shallow.copy(geometry = shallow.geometry.take(3) + listOf(GeoPoint(43.0006, -4.9996), GeoPoint(43.0006, -4.9992)))
+        assertEquals(90f, maneuverIcon(square, square.maneuvers.single()).angle, 5f)
+        // Geometry bending left while the router says right keeps the router's side and nominal angle.
+        val contradictory = shallow.copy(geometry = shallow.geometry.take(3) + listOf(GeoPoint(43.0008, -5.0003), GeoPoint(43.001, -5.0006)))
+        assertEquals(90f, maneuverIcon(contradictory, contradictory.maneuvers.single()).angle)
+        // Nearly straight geometry still shows which side to take.
+        val straight = shallow.copy(geometry = shallow.geometry.take(3) + listOf(GeoPoint(43.0009, -4.99999), GeoPoint(43.0012, -4.99998)))
+        assertEquals(30f, maneuverIcon(straight, straight.maneuvers.single()).angle)
+        // A slight turn never grows into a right angle, whatever the shape says.
+        val slight = square.copy(maneuvers = listOf(square.maneuvers.single().copy(type = 9)))
+        assertEquals(60f, maneuverIcon(slight, slight.maneuvers.single()).angle)
+        // A "bear right" that barely bends (carriageway split before a roundabout) is a fork, not a turn.
+        val split = straight.copy(maneuvers = listOf(straight.maneuvers.single().copy(type = 9)))
+        assertEquals(ManeuverIcon(ManeuverDirection.RIGHT, ManeuverStyle.KEEP, 45f), maneuverIcon(split, split.maneuvers.single()))
+        val bear = shallow.copy(maneuvers = listOf(turn.copy(type = 9)))
+        assertEquals(ManeuverStyle.SLIGHT, maneuverIcon(bear, bear.maneuvers.single()).style)
+    }
+
+    @Test fun `ETA follows each maneuver's own time rather than distance alone`() {
+        // Same lengths, but the first maneuver is slow (urban) and the second fast.
+        val uneven = route.copy(maneuvers = listOf(Maneuver("Start", 111, 1, 0, 1, 25), Maneuver("Left", 111, 15, 1, 2, 5), Maneuver("Arrive", 0, 4, 2, 2)))
+        val state = RouteGuidanceTracker(uneven).update(fix(lon = 0.001), 0, 0)
+        assertEquals(5_000.0, state.etaEpochMillis!!.toDouble(), 50.0)
+    }
+
+    @Test fun `ETA adapts to a rider faster than the router estimate`() {
+        // 10 km straight east, router says 1000 s (36 km/h); the rider covers it at 18 m/s (~65 km/h).
+        val points = (0..100).map { GeoPoint(0.0, it * 0.0008983) }
+        val long = RouteResult(points, listOf(Maneuver("Go", 10_000, 1, 0, 100, 1000), Maneuver("Arrive", 0, 4, 100, 100)), 10_000, 1000)
+        val tracker = RouteGuidanceTracker(long)
+        var state = tracker.update(fix(lon = 0.0, time = 0, speed = 18f), 0, 0)
+        assertEquals(1_000_000.0, state.etaEpochMillis!!.toDouble(), 1_000.0)
+        var t = 0L
+        var lon = 0.0
+        while (lon < 0.045) { // halfway
+            t += 1_000; lon += 18.0 / 111_320.0
+            state = tracker.update(fix(lon = lon, time = t, speed = 18f), t, t)
+        }
+        val remainingSeconds = (state.etaEpochMillis!! - t) / 1000.0
+        // ~5 km left at the real 18 m/s is ~280 s; the plain router estimate would be ~500 s.
+        assertTrue("remaining $remainingSeconds", remainingSeconds in 250.0..330.0)
+        assertTrue(tracker.pace.factor in 0.5..0.65)
+    }
+
+    @Test fun `long stops do not slow the learned pace and pace survives a recalculated route`() {
+        val pace = RidePace(warmupSeconds = 10.0)
+        pace.observe(100.0, 60.0)
+        assertEquals(0.6, pace.factor, 0.01)
+        val points = (0..10).map { GeoPoint(0.0, it * 0.0008983) }
+        val short = RouteResult(points, listOf(Maneuver("Go", 1_000, 1, 0, 10, 100)), 1_000, 100)
+        val tracker = RouteGuidanceTracker(short, pace = pace)
+        tracker.update(fix(lon = 0.0, time = 0, speed = 0f), 0, 0)
+        // Ten minutes stopped at the same spot (fixes every 10 s).
+        for (k in 1..60) tracker.update(fix(lon = 0.0, time = k.toLong(), speed = 0f), k * 10_000L, k * 10_000L)
+        assertTrue("factor ${pace.factor}", pace.factor < 1.0)
     }
 }
