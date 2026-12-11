@@ -85,6 +85,17 @@ def row(osm_id, tags, lat, lon, bounds=BOUNDS, coverage=None):
             safe_website(tags.get("website") or tags.get("contact:website")), safe_phone(tags.get("phone") or tags.get("contact:phone")))
 
 
+def camera_limit(value):
+    """OSM `maxspeed` as whole km/h; mph is converted. Zone codes, `none` and lists are dropped."""
+    match = re.fullmatch(r"\s*(\d{1,3})\s*(mph|km/h|kmh|kph)?\s*", value or "")
+    if not match:
+        return None
+    limit = int(match.group(1))
+    if match.group(2) == "mph":
+        limit = round(limit * 1.609344)
+    return limit if 5 <= limit <= 200 else None
+
+
 def camera_row(osm_id, tags, lat, lon, bounds=BOUNDS, coverage=None):
     fixed = tags.get("highway") == "speed_camera" or (
         tags.get("man_made") == "surveillance"
@@ -99,7 +110,7 @@ def camera_row(osm_id, tags, lat, lon, bounds=BOUNDS, coverage=None):
         return None
     # OSM direction is ambiguously used for lens/traffic direction. Keep raw evidence;
     # do not invent an enforced travel bearing or interpret forward/backward without a way.
-    return (osm_id, lat, lon, clean(tags.get("direction"), 40))
+    return (osm_id, lat, lon, clean(tags.get("direction"), 40), camera_limit(tags.get("maxspeed")))
 
 
 def read_poly(path):
@@ -174,7 +185,8 @@ def build(source, target, date, region="asturias", bounds=BOUNDS, source_url="ht
                 longitude REAL NOT NULL CHECK(longitude BETWEEN -180 AND 180),
                 address TEXT, opening_hours TEXT, website TEXT, phone TEXT);
             CREATE TABLE speed_cameras(id TEXT PRIMARY KEY NOT NULL, latitude REAL NOT NULL CHECK(latitude BETWEEN -90 AND 90),
-                longitude REAL NOT NULL CHECK(longitude BETWEEN -180 AND 180), direction TEXT);
+                longitude REAL NOT NULL CHECK(longitude BETWEEN -180 AND 180), direction TEXT,
+                maxspeed INTEGER CHECK(maxspeed BETWEEN 5 AND 200));
             CREATE INDEX speed_cameras_position ON speed_cameras(latitude,longitude);
             CREATE INDEX places_category_position ON places(category,latitude,longitude);
             CREATE INDEX places_position ON places(latitude,longitude);
@@ -182,9 +194,9 @@ def build(source, target, date, region="asturias", bounds=BOUNDS, source_url="ht
         """)
         # Ten columns, all values parameterized; apostrophes and SQL wildcard characters remain data.
         db.executemany("INSERT INTO places VALUES(?,?,?,?,?,?,?,?,?,?)", sorted(rows.values(), key=lambda value: value[0]))
-        db.executemany("INSERT INTO speed_cameras VALUES(?,?,?,?)", sorted(cameras.values()))
+        db.executemany("INSERT INTO speed_cameras VALUES(?,?,?,?,?)", sorted(cameras.values()))
         metadata = {
-            "camera_schema": "1", "camera_count": str(len(cameras)), "camera_recipe": "NavFrame fixed cameras 1.1.0",
+            "camera_schema": "2", "camera_count": str(len(cameras)), "camera_recipe": "NavFrame fixed cameras 1.2.0",
             "schema_version": "1", "region": region, "source": "OpenStreetMap / Geofabrik",
             "source_url": source_url,
             "osm_timestamp": date, "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),

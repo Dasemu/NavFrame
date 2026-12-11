@@ -122,6 +122,30 @@ class MapFrameComposerTest {
         Unit
     }
 
+    @Test fun speedCameraBannerSitsBelowTheManeuverCardWithoutCoveringIt() = runBlocking {
+        val map = Bitmap.createBitmap(480, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(44, 60, 76)) }
+        val route = RouteResult(listOf(GeoPoint(43.36, -5.85), GeoPoint(43.365, -5.845)), emptyList(), 12000, 900)
+        val state = NavigationState(route = route, nextManeuver = Maneuver("Gira a la derecha", 400, 10, 0, 1, 20),
+            distanceToNextManeuverMeters = 400, navigationStatus = NavigationStatus.NAVIGATING, speed = 24f)
+        val composer = MapFrameComposer()
+        val plain = decode(composer.compose(map, PointF(182f, 187f), state, NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
+        val radar = decode(composer.compose(map, PointF(182f, 187f), state.copy(speedCamera = SpeedCameraAlert("n/1", 300, 90)), NavigationMode.MAP_GPS, ConfiguredMapDataSource.DEFAULT_ATTRIBUTION))
+        try {
+            fun close(a: Int, b: Int) = kotlin.math.abs(Color.red(a) - Color.red(b)) < 12 && kotlin.math.abs(Color.green(a) - Color.green(b)) < 12
+            var changedCard = 0
+            for (y in 6..62) for (x in 284..474) if (!close(plain.getPixel(x, y), radar.getPixel(x, y))) changedCard++
+            assertEquals("Maneuver card must stay untouched", 0, changedCard)
+            var red = 0
+            for (y in 67..97) for (x in 284..474) { val c = radar.getPixel(x, y); if (Color.red(c) > 170 && Color.green(c) < 90 && Color.blue(c) < 90) red++ }
+            assertTrue("Banner draws the red speed-limit ring and border", red > 150)
+            assertTrue("Map stays visible beside the banner", close(radar.getPixel(180, 80), plain.getPixel(180, 80)))
+            assertTrue("Map stays visible below the banner", close(radar.getPixel(470, 110), plain.getPixel(470, 110)))
+            val directory = java.io.File(requireNotNull(System.getProperty("navframe.previewDir"))).apply { mkdirs() }
+            java.io.File(directory, "speed-camera.png").outputStream().use { radar.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        } finally { plain.recycle(); radar.recycle(); map.recycle() }
+        Unit
+    }
+
     @Test fun roundaboutShowsExitNumberAndDirection() = runBlocking {
         val map = Bitmap.createBitmap(480, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(44, 60, 76)) }
         // Heading north into the roundabout, leaving west: third exit, about 90° to the left.
