@@ -37,6 +37,11 @@ open class MainActivity : Activity() {
     private var placesGeneration = 0L
     private var placesDialog: AlertDialog? = null
     private var displayedPlaces: List<OfflinePlace> = emptyList()
+    private val fuelFinder by lazy { createFuelFinder() }
+    private val fuelPreferences by lazy { getSharedPreferences("fuel", MODE_PRIVATE) }
+    private var fuelJob: Job? = null
+    private var fuelGeneration = 0L
+    private var fuelDialog: AlertDialog? = null
     private var service: TftService? = null
     private var bound = false
     private var phoneMap: PhoneMapView? = null
@@ -166,6 +171,7 @@ open class MainActivity : Activity() {
         stopButton = button("Detener ruta") { positionWait?.cancel(); clearStops(); service?.stopRoute(); routeDialog?.dismiss(); hint.text = ""; stopButton.visibility = View.GONE }.apply { visibility = View.GONE; setTextColor(Color.WHITE); background = rounded(0xEEA83939.toInt(), 18) }
         root.addView(stopButton, FrameLayout.LayoutParams(-1, dp(56), android.view.Gravity.BOTTOM).apply { setMargins(dp(16), 0, dp(16), dp(28)) })
         root.addView(button("◎") { withPermissions(Action.POSITION) }.apply { contentDescription = "Centrar en mi posición y seguir el mapa"; background = rounded(0xFF50D5B6.toInt(), 28); setTextColor(0xFF0D191C.toInt()); elevation = dp(8).toFloat() }, FrameLayout.LayoutParams(dp(56), dp(56), android.view.Gravity.BOTTOM or android.view.Gravity.END).apply { setMargins(0, 0, dp(16), dp(104)) })
+        root.addView(button("⛽") { showFuelStations() }.apply { contentDescription = "Buscar gasolineras abiertas y baratas"; textSize = 22f; background = rounded(0xEE17212D.toInt(), 28); elevation = dp(8).toFloat() }, FrameLayout.LayoutParams(dp(56), dp(56), android.view.Gravity.BOTTOM or android.view.Gravity.END).apply { setMargins(0, 0, dp(16), dp(172)) })
         positionNotice = label("", 13f).apply {
             gravity = android.view.Gravity.CENTER
             setPadding(dp(14), dp(9), dp(14), dp(9))
@@ -192,6 +198,7 @@ open class MainActivity : Activity() {
             if (box.childCount > 0) box.addView(ui.divider())
             box.addView(ui.settingRow(title, subtitle, value = null) { dialog.dismiss(); action() })
         }
+        item("Gasolineras", "Abiertas y más baratas cerca") { showFuelStations() }
         item("Lugares cercanos", "Gasolina, talleres, comida…") { showPlaces() }
         item("Mapas offline") { showOfflineMaps() }
         item("Cargar ruta GPX") { chooseRouteFile() }
@@ -208,13 +215,15 @@ open class MainActivity : Activity() {
         onError = { hint.text = "Mapa no disponible · revisa Internet o el paquete offline" },
         onViewportChanged = { viewportPlaces.refresh(it) },
         onLongPress = { showMapPointSheet(it) }).also { it.setStops(stops.positions) }
+    /** Overridable so UI tests can answer without network. */
+    protected open fun createFuelFinder() = FuelStationFinder(cacheDir, { fuelPreferences.getString("tankerkoenig_key", null) })
     protected open fun hasReliablePosition(): Boolean = service?.hasFreshGpsFix() == true
     protected open fun recenterPhoneMap() { phoneMap?.recenter() }
 
     override fun onStart() { super.onStart(); uiStarted = true; phoneMap?.onStart(); bound = bindService(Intent(this, TftService::class.java), connection, Context.BIND_AUTO_CREATE) }
     override fun onResume() { super.onResume(); uiResumed = true; phoneMap?.onResume(); refreshPermissions(); tryAutoConnect(); startUpdateChecks() }
     override fun onPause() { uiResumed = false; updateChecks?.cancel(); updateChecks = null; phoneMap?.onPause(); super.onPause() }
-    override fun onStop() { uiStarted = false; hidePositionNotice(); placesDialog?.dismiss(); placesJob?.cancel(); placesGeneration++; viewportPlaces.cancel(); service?.setPhoneVisible(false); cancelSearch(); positionWait?.cancel(); observers?.cancel(); if (bound) unbindService(connection); bound = false; service = null; phoneMap?.onStop(); super.onStop() }
+    override fun onStop() { uiStarted = false; hidePositionNotice(); placesDialog?.dismiss(); placesJob?.cancel(); placesGeneration++; fuelDialog?.dismiss(); fuelJob?.cancel(); fuelGeneration++; viewportPlaces.cancel(); service?.setPhoneVisible(false); cancelSearch(); positionWait?.cancel(); observers?.cancel(); if (bound) unbindService(connection); bound = false; service = null; phoneMap?.onStop(); super.onStop() }
     override fun onDestroy() { hidePositionNotice(); routeDialog?.dismiss(); pickDialog?.dismiss(); updateDialog?.dismiss(); viewportPlaces.cancel(); scope.cancel(); phoneMap?.onDestroy(); phoneMap = null; super.onDestroy() }
     override fun onLowMemory() { super.onLowMemory(); phoneMap?.onLowMemory() }
     override fun onSaveInstanceState(outState: Bundle) { val map = Bundle(); phoneMap?.onSaveInstanceState(map); outState.putBundle("phone_map", map); pendingAction?.let { outState.putString("pending_action", it.name) }; super.onSaveInstanceState(outState) }
@@ -786,6 +795,89 @@ open class MainActivity : Activity() {
         dialog.setOnDismissListener { placesGeneration++; placesJob?.cancel(); if (placesDialog === dialog) placesDialog = null }
         dialog.show(); refresh(false)
     }
+    /**
+     * Fuel stations near the rider (fresh GPS fix, otherwise the map centre): one tap on a row
+     * navigates there, "+" adds it as a stop. Fuel type, sort and "open now" are remembered.
+     */
+    private fun showFuelStations() {
+        fuelDialog?.dismiss()
+        val gps = service?.takeIf { it.hasFreshGpsFix() }?.navigationState?.value?.position?.takeIf { it != GeoPoint(0.0, 0.0) }
+        val center = gps ?: searchCenter()
+        var fuel = FuelType.entries.firstOrNull { it.name == fuelPreferences.getString("type", null) } ?: FuelType.GASOLINE_95
+        var sort = if (fuelPreferences.getString("sort", null) == FuelSort.NEAREST.name) FuelSort.NEAREST else FuelSort.CHEAPEST
+        var openOnly = fuelPreferences.getBoolean("open_only", true)
+        var loaded: FuelSearchResult? = null
+        val box = ui.body()
+        box.addView(ui.caption(if (gps != null) "Cerca de tu posición" else "Cerca del centro del mapa", 13f))
+        val fuelChips = ui.row(); val filterChips = ui.row()
+        box.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(fuelChips) })
+        box.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(filterChips) })
+        val status = ui.caption("Buscando gasolineras…", 13f)
+        val list = ui.column()
+        val attribution = ui.caption("")
+        box.addView(status); box.addView(list); box.addView(attribution)
+        val dialog = ui.dialog("Gasolineras", box)
+        fuelDialog = dialog
+        fun saveChoices() = fuelPreferences.edit().putString("type", fuel.name).putString("sort", sort.name).putBoolean("open_only", openOnly).apply()
+        fun render() {
+            val result = loaded ?: return
+            val now = java.time.LocalDateTime.now()
+            var shown = selectFuelStations(result.stations, center, NEAR_FUEL_RADIUS_METERS, now, openOnly, sort)
+            var radius = NEAR_FUEL_RADIUS_METERS
+            if (shown.size < 3) { radius = WIDE_FUEL_RADIUS_METERS; shown = selectFuelStations(result.stations, center, radius, now, openOnly, sort) }
+            list.removeAllViews()
+            val radiusLabel = "${(radius / 1000).toInt()} km"
+            status.text = listOfNotNull(
+                when { shown.isEmpty() -> "Ninguna gasolinera${if (openOnly) " abierta" else ""} a menos de $radiusLabel"; shown.size == 1 -> "1 gasolinera · $radiusLabel"; else -> "${shown.size} gasolineras · $radiusLabel" },
+                result.note,
+            ).joinToString("\n")
+            attribution.text = (shown.map { it.station.source }.distinct().ifEmpty { listOf(result.source) }.joinToString(" · ") { it.attribution }) + " · los horarios no tienen en cuenta festivos"
+            val spain = java.util.Locale("es", "ES")
+            shown.forEachIndexed { index, item ->
+                val station = item.station
+                if (index > 0) list.addView(ui.divider())
+                val title = station.price?.let { "%.3f €  %s".format(spain, it, station.name) } ?: station.name
+                val hours = when (item.openState) {
+                    OpenState.OPEN -> item.closesAtMinute?.let { "Abierta hasta %02d:%02d".format(spain, it / 60, it % 60) } ?: "Abierta 24 h"
+                    OpenState.CLOSED -> "Cerrada ahora"
+                    OpenState.UNKNOWN -> "Horario no disponible"
+                }
+                val distance = if (item.distanceMeters < 1000) "${item.distanceMeters.toInt()} m" else "%.1f km".format(spain, item.distanceMeters / 1000)
+                val subtitle = listOfNotNull(distance, hours, if (station.lowCost) "low-cost" else null, station.address).joinToString(" · ")
+                list.addView(row().apply {
+                    addView(ui.listRow(title, subtitle) { dialog.dismiss(); chooseDestination(station.position, station.name, result.source.attribution) }.apply { contentDescription = "$title. $subtitle. Tocar para ir" }, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(ui.secondaryButton("+") { dialog.dismiss(); addStop(station.position, station.name) }.apply { contentDescription = "Añadir ${station.name} como parada" }, LinearLayout.LayoutParams(dp(56), dp(56)))
+                })
+            }
+            val places = shown.map { OfflinePlace(it.station.id, it.station.name, PlaceCategory.FUEL, it.station.position, it.station.address, it.station.hours, distanceMeters = it.distanceMeters) }
+            displayedPlaces = places; phoneMap?.setPlaces(places)
+        }
+        fun load() {
+            fuelJob?.cancel(); val generation = ++fuelGeneration
+            loaded = null; list.removeAllViews(); status.text = "Buscando gasolineras…"
+            val requested = fuel
+            fuelJob = scope.launch {
+                try {
+                    val result = fuelFinder.find(center, requested)
+                    ensureActive(); if (generation != fuelGeneration) return@launch
+                    loaded = result; render()
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { if (generation == fuelGeneration) status.text = "No se pudieron buscar gasolineras · revisa la conexión" }
+            }
+        }
+        fun renderChips() {
+            fuelChips.removeAllViews(); filterChips.removeAllViews()
+            FuelType.entries.forEach { type ->
+                fuelChips.addView(ui.chip(type.labelSpanish, fuel == type) { if (fuel != type) { fuel = type; saveChoices(); renderChips(); load() } }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+            }
+            filterChips.addView(ui.chip("Más baratas", sort == FuelSort.CHEAPEST) { sort = FuelSort.CHEAPEST; saveChoices(); renderChips(); render() }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+            filterChips.addView(ui.chip("Más cercanas", sort == FuelSort.NEAREST) { sort = FuelSort.NEAREST; saveChoices(); renderChips(); render() }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+            filterChips.addView(ui.chip("Abiertas", openOnly) { openOnly = !openOnly; saveChoices(); renderChips(); render() }, LinearLayout.LayoutParams(-2, -2))
+        }
+        renderChips()
+        dialog.setOnDismissListener { fuelGeneration++; fuelJob?.cancel(); if (fuelDialog === dialog) fuelDialog = null }
+        dialog.show(); load()
+    }
     private fun placeDistance(place: OfflinePlace): String = place.distanceMeters?.let { if (it < 1000) "${it.toInt()} m" else "%.1f km".format(java.util.Locale.ROOT, it / 1000) } ?: "distancia no disponible"
     private fun showPlaceDetails(place: OfflinePlace) {
         val box = ui.body()
@@ -909,6 +1001,7 @@ open class MainActivity : Activity() {
         val geocoderEndpoint = field("Servidor de búsqueda (Nominatim)", geocoderPreferences.getString("endpoint", NominatimGeocoder.DEFAULT_ENDPOINT) ?: NominatimGeocoder.DEFAULT_ENDPOINT)
         val catalogUrl = field("Catálogo de regiones", catalogPreferences.getString("url", DEFAULT_REGIONAL_CATALOG) ?: DEFAULT_REGIONAL_CATALOG)
         val style = field("Estilo de mapa (vacío para el predeterminado)", if (source.uri.startsWith("asset://")) "" else source.uri)
+        val tankerkoenig = field("Clave Tankerkönig (precios en Alemania, gratis en tankerkoenig.de)", fuelPreferences.getString("tankerkoenig_key", "") ?: "")
         content.addView(ui.caption("Créditos del proveedor: ${source.attribution} (no editables)"))
         lateinit var dialog: AlertDialog
         content.addView(ui.primaryButton("Guardar") {
@@ -916,13 +1009,16 @@ open class MainActivity : Activity() {
                 ValhallaRoutingEngine.validateEndpoint(routeEndpoint.text.toString()); NominatimGeocoder.validateEndpoint(geocoderEndpoint.text.toString())
                 val address = catalogUrl.text.toString().trim()
                 if (address.isNotEmpty()) RegionalDownloadManager.validateAddress(address)
+                val fuelKey = tankerkoenig.text.toString().trim()
+                require(fuelKey.isEmpty() || fuelKey.matches(Regex("[0-9a-fA-F-]{36}")))
+                fuelPreferences.edit().putString("tankerkoenig_key", fuelKey).apply()
                 getSharedPreferences("routing", MODE_PRIVATE).edit().putString("endpoint", routeEndpoint.text.toString().trim()).apply()
                 geocoderPreferences.edit().putString("endpoint", geocoderEndpoint.text.toString().trim()).apply()
                 catalogPreferences.edit().putString("url", address).apply()
                 current.saveMapSource(style.text.toString(), source.attribution); phoneMap?.loadStyle(current.mapSource()); phoneMap?.refreshPlaces(); credits.text = compactAttribution(current.mapSource().attribution)
                 hint.text = "Configuración guardada"
                 dialog.dismiss()
-            } catch (_: Exception) { hint.text = "Revisa las direcciones: deben ser HTTPS válidas" }
+            } catch (_: Exception) { hint.text = "Revisa las direcciones (HTTPS válidas) y la clave de Tankerkönig" }
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) })
         content.addView(ui.textButton("Restaurar valores predeterminados") {
             try {
@@ -1223,3 +1319,7 @@ open class MainActivity : Activity() {
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density).toInt()
 }
+
+/** Fuel list radius; widened once when fewer than three stations are found. */
+private const val NEAR_FUEL_RADIUS_METERS = 10_000.0
+private const val WIDE_FUEL_RADIUS_METERS = 25_000.0
