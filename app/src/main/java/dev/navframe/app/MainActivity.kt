@@ -847,6 +847,20 @@ open class MainActivity : Activity() {
         val alertPreferences = getSharedPreferences("navigation_alerts", MODE_PRIVATE)
         content.addView(ui.switchRow("Avisos de radares fijos", "Datos comunitarios de OpenStreetMap, incompletos. Comprueba la normativa y respeta siempre las señales.", alertPreferences.getBoolean("radars_enabled", false)) { alertPreferences.edit().putBoolean("radars_enabled", it).apply() })
         content.addView(ui.caption("Radares: © OpenStreetMap contributors · ODbL"))
+        content.addView(ui.divider())
+        content.addView(ui.switchRow("Aprender mi ritmo", "Ajusta el tiempo de llegada a cómo conduces tú, según el tipo de vía, la hora y las rutas que repites. Los datos se quedan en el móvil.", current.riderProfileEnabled()) { current.setRiderProfileEnabled(it) })
+        content.addView(ui.divider())
+        var profileRow: LinearLayout? = null
+        profileRow = ui.settingRow("Borrar mi ritmo", current.riderProfileSummary(), value = null) {
+            AlertDialog.Builder(this).setTitle("¿Borrar tu ritmo aprendido?")
+                .setMessage("El tiempo de llegada volverá a ser el del servidor de rutas hasta que vuelvas a rodar con guiado.")
+                .setPositiveButton("Borrar") { _, _ ->
+                    current.clearRiderProfile()
+                    profileRow?.let { ui.subtitleOf(it)?.text = current.riderProfileSummary() }
+                    hint.text = "Ritmo borrado"
+                }.setNegativeButton("Cancelar", null).show()
+        }
+        content.addView(profileRow)
 
         // Motorcycle display: TFT zoom and Yamaha connection.
         content.addView(ui.sectionHeader("Pantalla de la moto"))
