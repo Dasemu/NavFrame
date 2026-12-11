@@ -828,7 +828,7 @@ class TftService : Service() {
                 if (rejoin != null && rejoin !== plan.importedBase) { importedProgressMeters = 0.0; approachDone = true }
                 shownRoute = replacement
                 if (!preparedDestinationDirty && routePlan === plan) routePlan = replacement
-                guidance = RouteGuidanceTracker(result)
+                guidance = RouteGuidanceTracker(result, pace = guidance?.pace ?: RidePace())
                 rerouteFailures = 0
                 mutableRouteInfo.value = "Ruta recalculada · guiado GPS activo"
             } catch (cancelled: CancellationException) {
