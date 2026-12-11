@@ -764,7 +764,7 @@ class TftService : Service() {
     /** Route with the rider's personal time to show; guidance still reads the router's own times. */
     private fun personalized(route: RouteResult): RouteResult =
         if (!riderProfileEnabled() || route.imported || route.durationSeconds <= 0) route
-        else route.copy(personalSeconds = riderProfile.estimate(route, currentDayPart()).seconds)
+        else riderProfile.estimate(route, currentDayPart()).seconds.let { if (it == route.durationSeconds) route else route.copy(personalSeconds = it) }
     /** Add the trip's riding to the profile once, when guidance ends or arrives. */
     private fun finishTrip(arrived: Boolean) {
         val trip = tripLearning ?: return
