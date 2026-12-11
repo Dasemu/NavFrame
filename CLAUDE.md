@@ -34,4 +34,4 @@ fix/*  ─┴─► development ──(release PR)──► main
   `main` bumps Z. Every bump on `main` is tagged `vX.Y.Z`. X is only bumped by hand, in a PR that
   edits the files listed in `.github/version-files`. Never change the version otherwise, and leave
   `version-bot` commits alone.
-- Packages: `.github/workflows/release.yml` builds the signed production APK on every `vX.Y.Z` tag (every merge into `main`) and attaches it (with `SHA256SUMS.txt` and `build-info.json`) to a GitHub release tagged `app-vX.Y.Z-build-N-<sha>`, the format the in-app updater reads.
+- Packages: `.github/workflows/release.yml` builds the signed production APK on every `vX.Y.Z` tag (every merge into `main`) and attaches it (with `SHA256SUMS.txt` and `build-info.json`) to a GitHub release tagged `app-vX.Y.Z-build-N-<sha>`, the format the in-app updater reads. Release notes come from `docs/releases/X.Y.Z.md` (English); add it in the release or hotfix PR.

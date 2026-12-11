@@ -14,7 +14,9 @@ Work follows `feat/*`/`fix/*` -> `development` -> `main` (hotfixes: `hotfix/*` -
 | Tag `vX.Y.Z` (every bump on `main`) | `release.yml` builds the signed production APK and publishes it with `SHA256SUMS.txt` and `build-info.json` in a GitHub Release tagged `app-vX.Y.Z-build-N-<sha12>`. |
 | Any push / pull request | `CI` (`ci.yml`): debug build, unit tests and lint; no release publication. |
 
-APK versionCode is `1000000 + github.run_number` of the release run, so successive production builds can update each other. Offline-region release/catalog workflows are separate.
+The build number N is `100 + github.run_number` of the release run (the offset keeps it above build 79, the last one published by the previous workflow) and the APK versionCode is `1000000 + N`, so successive production builds can update each other. Never lower the offset. Only the APK, `SHA256SUMS.txt` and `build-info.json` are attached.
+
+Release notes are read from `docs/releases/X.Y.Z.md`, written in English. Add the file in the PR that will produce that version (the release PR into `main` produces the next minor, a hotfix the next patch); without it the workflow falls back to GitHub's generated notes. Offline-region release/catalog workflows are separate.
 
 ## In-app updates
 
