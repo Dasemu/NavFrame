@@ -56,6 +56,8 @@ open class MainActivity : Activity() {
     private var routeLoading: ProgressBar? = null
     private var retryRouteButton: Button? = null
     private var startRequested = false
+    /** A GPS wait owned by [positionWait] keeps the route spinner on; see [updateRouteLoading]. */
+    private var waitingForGps = false
     private val unifiedSearch by lazy { UnifiedPlaceSearch(placeRepository) }
     private val viewportPlaces by lazy { OfflineViewportController(scope, placeRepository, { displayedPlaces = it; phoneMap?.setPlaces(it) }) }
     private lateinit var stopButton: Button
@@ -310,12 +312,12 @@ open class MainActivity : Activity() {
                 radarBanner?.visibility = if (alert == null) View.GONE else View.VISIBLE
             } }
             launch { current.connectionState.collect { connectionInfo.text = "●  Yamaha · " + when(it) { ConnectionState.CONNECTED -> "conectada"; ConnectionState.CONNECTING, ConnectionState.HANDSHAKING -> "conectando"; ConnectionState.ERROR -> "reintentar"; else -> "conectar" } } }
-            launch { current.routeInfo.collect { routeInfo.text = it; startButton?.isEnabled = current.hasPreparedRoute(); routeLoading?.visibility = if (it.startsWith("Calculando")) View.VISIBLE else View.GONE; retryRouteButton?.visibility = if (it.startsWith("No se pudo") || it.startsWith("Tiempo de espera")) View.VISIBLE else View.GONE } }
+            launch { current.routeInfo.collect { routeInfo.text = it; startButton?.isEnabled = current.hasPreparedRoute(); updateRouteLoading(); retryRouteButton?.visibility = if (it.startsWith("No se pudo") || it.startsWith("Tiempo de espera")) View.VISIBLE else View.GONE; dismissStartedRouteSheet(current) } }
             launch { current.navigationState.collect { state ->
                 phoneMap?.update(state)
                 stopButton.visibility = if (current.hasActiveGuidance()) View.VISIBLE else View.GONE
                 if (state.navigationStatus == NavigationStatus.ARRIVED && !stops.isEmpty) clearStops()
-                if (startRequested && current.hasActiveGuidance()) { routeDialog?.dismiss(); startRequested = false }
+                dismissStartedRouteSheet(current)
 
                 val demo = current.navigationMode.value == NavigationMode.MAP_DEMO || current.navigationMode.value == NavigationMode.DEMO
                 guidance.text = when (state.navigationStatus) {
@@ -435,14 +437,18 @@ open class MainActivity : Activity() {
         startButton?.isEnabled = false
         if (origin.selectedItemPosition == 1) { current.calculateRoute(target, true, current.routingEndpoint(), routeOptions, stops.positions); return }
         if (current.hasFreshGpsFix()) { current.calculateRoute(target, false, current.routingEndpoint(), routeOptions, stops.positions); return }
-        current.setPhoneVisible(true); hint.text = "Esperando una posición GPS reciente…"; routeInfo.text = "Esperando una posición GPS reciente…"; routeLoading?.visibility = View.VISIBLE
+        current.setPhoneVisible(true); hint.text = "Esperando una posición GPS reciente…"; routeInfo.text = "Esperando una posición GPS reciente…"
         positionWait?.cancel()
+        waitingForGps = true; updateRouteLoading()
         positionWait = scope.launch {
+            val self = coroutineContext.job
             try {
                 withTimeout(20_000) { current.gpsReady.first { it && current.hasFreshGpsFix() } }
                 ensureActive()
                 current.calculateRoute(target, false, current.routingEndpoint(), routeOptions, stops.positions)
-            } catch (cancelled: CancellationException) { currentCoroutineContext().ensureActive(); hint.text = "Sin GPS · activa ubicación y prueba de nuevo"; routeInfo.text = hint.text; routeLoading?.visibility = View.GONE; retryRouteButton?.visibility = View.VISIBLE }
+            } catch (_: TimeoutCancellationException) { hint.text = "Sin GPS · activa ubicación y prueba de nuevo"; routeInfo.text = hint.text; retryRouteButton?.visibility = View.VISIBLE }
+            // Cancelled by another action too: the spinner must never outlive its wait.
+            finally { finishGpsWait(self) }
         }
     }
     private fun chooseRouteFile() {
@@ -510,9 +516,9 @@ open class MainActivity : Activity() {
         if (!current.preparedRouteIsImported()) { hint.text = "Vuelve a cargar la ruta GPX"; return }
         startWhenGuidanceReady("Esperando GPS preciso para iniciar el GPX…") {
             if (!current.preparedRouteIsImported()) return@startWhenGuidanceReady
-            routeLoading?.visibility = View.VISIBLE
+            // The approach leg reports "Calculando…" through routeInfo, which drives the spinner.
             current.prepareImportedApproach { approached ->
-                routeLoading?.visibility = View.GONE
+                updateRouteLoading()
                 if (!approached) hint.text = "No se pudo calcular el camino hasta el inicio del GPX · dirígete al primer punto"
                 // The sheet may have been closed while the leg was calculated: then do not start.
                 if (routeDialog?.isShowing == true && current.preparedRouteIsImported()) perform(Action.ROUTE)
@@ -526,9 +532,10 @@ open class MainActivity : Activity() {
         if (current.hasGuidanceGpsFix()) { start(); return }
         current.setPhoneVisible(true)
         hint.text = message
-        routeLoading?.visibility = View.VISIBLE
         startButton?.isEnabled = false
+        waitingForGps = true; updateRouteLoading()
         positionWait = scope.launch {
+            val self = coroutineContext.job
             try {
                 withTimeout(60_000) {
                     // Map readiness stays true while accuracy improves from 100 m to 25 m.
@@ -537,11 +544,29 @@ open class MainActivity : Activity() {
             } catch (_: TimeoutCancellationException) {
                 hint.text = "Sin GPS preciso · activa ubicación y pulsa Iniciar de nuevo"
                 return@launch
-            } finally { routeLoading?.visibility = View.GONE; startButton?.isEnabled = current.hasPreparedRoute() }
+            } finally { if (finishGpsWait(self)) startButton?.isEnabled = current.hasPreparedRoute() }
             ensureActive()
             hint.text = ""
             start()
         }
+    }
+    /**
+     * One rule for the route spinner: on while a GPS wait or a route calculation is pending.
+     * Separate show/hide calls left it spinning forever when a wait was cancelled by another action.
+     */
+    private fun updateRouteLoading() {
+        val calculating = service?.routeInfo?.value?.startsWith("Calculando") == true
+        routeLoading?.visibility = if (waitingForGps || calculating) View.VISIBLE else View.GONE
+    }
+    /** Ends the GPS wait [job] unless a newer one replaced it; true when [job] still owned it. */
+    private fun finishGpsWait(job: Job): Boolean {
+        if (positionWait !== job) return false
+        waitingForGps = false; updateRouteLoading()
+        return true
+    }
+    /** Start is asynchronous for GPS routes: close the sheet once guidance is really running. */
+    private fun dismissStartedRouteSheet(current: TftService) {
+        if (startRequested && current.hasActiveGuidance()) { startRequested = false; routeDialog?.dismiss() }
     }
     private fun cancelSearch() { searchGeneration++; searchJob?.cancel(); searchJob = null }
     private fun searchDestination() {
@@ -715,6 +740,8 @@ open class MainActivity : Activity() {
         retryRouteButton = ui.secondaryButton("Reintentar cálculo") { withPermissions(Action.CALCULATE) }.apply { visibility = View.GONE }; box.addView(retryRouteButton)
         startButton = ui.primaryButton("Iniciar") { withPermissions(Action.ROUTE) }.apply { isEnabled = service?.hasPreparedRoute() == true }; box.addView(startButton, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         val dialog = AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(box) }).setNegativeButton("Cerrar", null).create()
+        // Closing the sheet cancels a start still waiting for precise GPS: it must not begin later on its own.
+        dialog.setOnDismissListener { if (routeDialog === dialog) { positionWait?.cancel(); startRequested = false } }
         routeDialog = dialog; dialog.show()
         dialog.window?.apply { setBackgroundDrawable(rounded(0xFF17212D.toInt(), 24)); setGravity(android.view.Gravity.BOTTOM); setLayout(-1, -2); setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) }
         (getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(searchQuery.windowToken, 0)

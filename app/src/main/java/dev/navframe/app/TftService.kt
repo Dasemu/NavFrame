@@ -521,6 +521,14 @@ class TftService : Service() {
         if (routePreview && shownRoute != null) {
             shownRoute = null
             latestNavigationState = latestNavigationState.copy(route = null, nextManeuver = null, distanceToNextManeuverMeters = null, remainingDistanceMeters = null, etaEpochMillis = null, navigationStatus = NavigationStatus.IDLE)
+            // A preview has no render loop: replace its frame or the TFT keeps showing the discarded route.
+            if (navigationJob?.isActive != true) {
+                val epoch = navigationEpoch
+                scope.launch {
+                    val frame = navigationRenderer.render(NavigationState(), NavigationMode.IDLE, null)
+                    if (epoch == navigationEpoch && shownRoute == null) publishFrame(frame)
+                }
+            }
         }
         preparedGeneration++
         routeJob?.cancel()
