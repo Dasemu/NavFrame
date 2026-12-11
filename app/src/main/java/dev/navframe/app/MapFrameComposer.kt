@@ -127,7 +127,7 @@ class MapFrameComposer {
                 }
             } else if (preview) {
                 val route = requireNotNull(state.route)
-                val summary = if (route.imported && route.maneuvers.isEmpty()) "GPX · %.1f km · seguir trazado".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0) else "PREVIA · %.1f km · %d min".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0, (route.durationSeconds + 59) / 60)
+                val summary = if (route.imported && route.maneuvers.isEmpty()) "GPX · %.1f km · seguir trazado".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0) else "PREVIA · %.1f km · %d min".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0, (route.shownSeconds + 59) / 60)
                 text(fitted(summary, 13f, 460f), 8f, 31f, 13f)
             }
 
