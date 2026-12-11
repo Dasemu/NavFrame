@@ -200,6 +200,65 @@ fun maneuverDirection(type: Int?): ManeuverDirection = when (type) {
     else -> ManeuverDirection.UNKNOWN
 }
 
+/** How a maneuver is taken, refining [ManeuverDirection] so the HUD does not draw every fork or exit as a 90° turn. */
+enum class ManeuverStyle { TURN, SLIGHT, SHARP, KEEP, EXIT, MERGE }
+
+/** Valhalla type to icon style: slight/sharp turns, forks (stay), ramps/exits and merges keep their own shape. */
+fun maneuverStyle(type: Int?): ManeuverStyle = when (type) {
+    9, 16 -> ManeuverStyle.SLIGHT
+    11, 14 -> ManeuverStyle.SHARP
+    22, 23, 24 -> ManeuverStyle.KEEP
+    17, 18, 19, 20, 21 -> ManeuverStyle.EXIT
+    25, 37, 38 -> ManeuverStyle.MERGE
+    else -> ManeuverStyle.TURN
+}
+
+/** What the HUD draws for a maneuver; [angle] is the turn in degrees clockwise from straight ahead. */
+data class ManeuverIcon(val direction: ManeuverDirection, val style: ManeuverStyle, val angle: Float)
+
+/**
+ * Icon for [maneuver]. Plain turns (slight, normal, sharp) are drawn at the angle the route geometry
+ * actually takes at the junction, so a 30° bend that Valhalla labels "turn right" does not look like a
+ * right angle. The geometry only adjusts the angle: the side always comes from the maneuver type.
+ */
+fun maneuverIcon(route: RouteResult?, maneuver: Maneuver?): ManeuverIcon {
+    val direction = maneuverDirection(maneuver?.type)
+    val style = maneuverStyle(maneuver?.type)
+    val sign = when (direction) { ManeuverDirection.RIGHT -> 1f; ManeuverDirection.LEFT -> -1f; else -> return ManeuverIcon(direction, style, 0f) }
+    val nominal = when (style) { ManeuverStyle.SLIGHT -> 45f; ManeuverStyle.SHARP -> 135f; ManeuverStyle.TURN -> 90f; else -> 45f }
+    if (style !in setOf(ManeuverStyle.TURN, ManeuverStyle.SLIGHT, ManeuverStyle.SHARP)) return ManeuverIcon(direction, style, sign * nominal)
+    val measured = if (route != null && maneuver != null) maneuverTurnAngle(route, maneuver) else null
+    // Each type keeps a plausible range, so a short or noisy shape cannot turn "slight" into a right angle.
+    val range = when (style) { ManeuverStyle.SLIGHT -> 25f..60f; ManeuverStyle.SHARP -> 110f..155f; else -> 30f..135f }
+    val magnitude = measured?.takeIf { it * sign > 0 }?.let { abs(it).coerceIn(range) } ?: nominal
+    return ManeuverIcon(direction, style, sign * magnitude)
+}
+
+/**
+ * Turn at the start of [maneuver] from the route geometry, in degrees clockwise from straight ahead
+ * (-180..180): the heading over the [spanMeters] before the junction versus the [spanMeters] after it.
+ * Null when the geometry cannot tell.
+ */
+fun maneuverTurnAngle(route: RouteResult, maneuver: Maneuver, spanMeters: Double = 25.0): Float? {
+    val at = maneuver.beginShapeIndex ?: return null
+    val points = route.geometry
+    if (at < 1 || at >= points.lastIndex) return null
+    val junction = points[at]
+    var before = at - 1
+    while (before > 0 && earthDistance(points[before], junction) < spanMeters) before--
+    var after = at + 1
+    while (after < points.lastIndex && earthDistance(junction, points[after]) < spanMeters) after++
+    val inbound = initialBearing(points[before], junction) ?: return null
+    val outbound = initialBearing(junction, points[after]) ?: return null
+    return (((outbound - inbound) % 360 + 540) % 360 - 180).toFloat()
+}
+private fun initialBearing(a: GeoPoint, b: GeoPoint): Double? {
+    if (a == b) return null
+    val lon = Math.toRadians(wrappedLongitude(b.longitude - a.longitude))
+    val latA = Math.toRadians(a.latitude); val latB = Math.toRadians(b.latitude)
+    return Math.toDegrees(atan2(sin(lon) * cos(latB), cos(latA) * sin(latB) - sin(latA) * cos(latB) * cos(lon)))
+}
+
 private class SustainedFixes {
     private var since: Long? = null
     private var count = 0
