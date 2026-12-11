@@ -33,7 +33,11 @@ class TftServiceRouteWeatherTest {
         }
         try {
             service.prepareImportedRoute(trace)
-            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100))
+            // Parsing runs on Dispatchers.Default; the result comes back through the main looper.
+            val deadline = System.nanoTime() + 5_000_000_000
+            while (service.routeWeather.value?.startsWith("Consultando") == true && System.nanoTime() < deadline) {
+                Thread.sleep(10); shadowOf(Looper.getMainLooper()).idle()
+            }
             assertEquals(1, urls.size)
             assertTrue(urls.single().contains("latitude=43.40,43.50&longitude=-5.85,-5.85"))
             assertTrue(service.routeWeather.value!!.startsWith("⚠ Tiempo en la ruta: niebla hacia el km"))
