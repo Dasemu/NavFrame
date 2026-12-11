@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,10 @@ from urllib.parse import urljoin
 
 INDEX = 'https://download.geofabrik.de/index-v1-nogeom.json'
 ROOT = Path(__file__).resolve().parents[2]
+# Oversized regions are bisected into at most this many packages.
+MAX_PARTS = 8
+# Room for the longer final ID and name in a part's manifest compared with its trial build.
+PART_MARGIN = 1024 * 1024
 # Geofabrik and GitHub runners fail transiently (503s under load, read timeouts, resets).
 RETRY_STATUS = {429, 500, 502, 503, 504}
 RETRY_DELAYS = (15, 60, 180)
@@ -199,6 +204,76 @@ def merge(paths):
     return {'schemaVersion': 1, 'regions': [entries[key] for key in sorted(entries)]}
 
 
+def build_package(args, selected, identifier, name, poly, source_url, archive, work, map_pmtiles=None, pois=None):
+    """Run build-region.py and return the catalog entry it wrote beside the archive."""
+    command = [sys.executable, str(ROOT / 'tools/offline/build-region.py'),
+               '--id', identifier, '--name', name, '--version', args.version,
+               '--pbf', str(args.pbf), '--coverage-poly', str(poly),
+               '--coverage-url', selected['coverage'],
+               '--planetiler-jar', str(args.planetiler_jar), '--java-heap', args.java_heap,
+               '--python', sys.executable,
+               '--source-url', source_url, '--output', str(archive), '--work', str(work)]
+    if map_pmtiles:
+        command += ['--map-pmtiles', str(map_pmtiles)]
+    if pois:
+        command += ['--pois-sqlite', str(pois)]
+    subprocess.run(command, check=True)
+    return json.loads((archive.parent / 'regional-catalog.json').read_text())['regions'][0]
+
+
+def region_geometry(poly):
+    from coverage import read_geojson
+    from shapely import make_valid
+    from shapely.geometry import shape
+    geometry = shape(read_geojson(poly))
+    return geometry if geometry.is_valid else make_valid(geometry, method='structure', keep_collapsed=False)
+
+
+def split_region(args, selected, poly, source_url, budget, work):
+    """Bisect an oversized region until every part fits the budget; returns (archive, entry, pois)."""
+    import split
+    slug = selected['id'].replace('/', '-')
+    full_pois = work / 'pois-full.sqlite'
+    shutil.move(work / 'pois.sqlite', full_pois)
+    (work / 'map.pmtiles').unlink(missing_ok=True)
+    pending = [((label,), part) for label, part in split.bisect(region_geometry(poly))]
+    accepted = []
+    while pending:
+        path, geometry = pending.pop(0)
+        node = work / 'parts' / '-'.join(path)
+        trial_id = f"gf-{slug}-trial-{'-'.join(path)}"
+        split.write_poly(geometry, node / 'region.poly', selected['id'])
+        split.subset_pois(full_pois, node / 'pois-trial.sqlite', geometry, trial_id)
+        trial = node / 'trial.navframe'
+        build_package(args, selected, trial_id, selected['name'], node / 'region.poly', source_url, trial, node,
+                      pois=node / 'pois-trial.sqlite')
+        size = trial.stat().st_size
+        trial.unlink()
+        shutil.rmtree(node / 'tmp', ignore_errors=True)
+        print(f"Part {'-'.join(path)} of {selected['id']}: {size} bytes", file=sys.stderr)
+        if size < budget - PART_MARGIN:
+            accepted.append((path, geometry, node))
+            continue
+        (node / 'map.pmtiles').unlink(missing_ok=True)
+        halves = split.bisect(geometry)
+        if len(accepted) + len(pending) + len(halves) > MAX_PARTS:
+            raise ValueError(f'Package exceeds publication budget even when split into {MAX_PARTS} parts')
+        pending.extend(((*path, label), part) for label, part in halves)
+    accepted.sort(key=lambda item: item[0])
+    results = []
+    for (path, geometry, node), label in zip(accepted, split.part_labels([item[0] for item in accepted])):
+        identifier = f'gf-{slug}-{label}'
+        pois = node / 'pois-final.sqlite'
+        split.subset_pois(full_pois, pois, geometry, identifier)
+        archive = args.output / f'{identifier}-{args.version}.navframe'
+        entry = build_package(args, selected, identifier, f"{selected['name']} ({label})", node / 'region.poly',
+                              source_url, archive, node / 'final', map_pmtiles=node / 'map.pmtiles', pois=pois)
+        results.append((archive, entry, pois))
+        shutil.rmtree(node / 'final')
+        (node / 'map.pmtiles').unlink()
+    return results
+
+
 def build(args, selected):
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', args.version):
         raise ValueError('Invalid immutable version')
@@ -210,27 +285,29 @@ def build(args, selected):
     checksum = work / 'region.osm.pbf.md5'
     source_url = download_extract(selected['source'], pbf, checksum, args.max_input_mib * 1024 * 1024)
     download(selected['coverage'], poly, 16 * 1024 * 1024)
+    args.pbf = pbf
     slug = selected['id'].replace('/', '-')
     archive = args.output / f"gf-{slug}-{args.version}.navframe"
-    subprocess.run([sys.executable, str(ROOT / 'tools/offline/build-region.py'),
-                    '--id', f"gf-{slug}", '--name', selected['name'], '--version', args.version,
-                    '--pbf', str(pbf), '--coverage-poly', str(poly), '--coverage-url', selected['coverage'],
-                    '--planetiler-jar', str(args.planetiler_jar), '--java-heap', args.java_heap,
-                    '--python', sys.executable,
-                    '--source-url', source_url, '--output', str(archive), '--work', str(work)], check=True)
-    if archive.stat().st_size >= args.max_package_mib * 1024 * 1024:
-        raise ValueError('Package exceeds publication budget; select a smaller region')
-    catalog_path = args.output / 'regional-catalog.json'
-    catalog = json.loads(catalog_path.read_text())
-    entry = catalog['regions'][0]
+    budget = args.max_package_mib * 1024 * 1024
+    entry = build_package(args, selected, f'gf-{slug}', selected['name'], poly, source_url, archive, work)
+    if archive.stat().st_size < budget:
+        packages = [(archive, entry, work / 'pois.sqlite')]
+    else:
+        print(f"{selected['id']} is {archive.stat().st_size} bytes; splitting it into parts", file=sys.stderr)
+        archive.unlink()
+        packages = split_region(args, selected, poly, source_url, budget, work)
     tag = f"offline-gf-{slug}-{args.version}"
-    entry['archive']['url'] = f'https://github.com/{args.repository}/releases/download/{tag}/{archive.name}'
-    entry.update({key: selected[key] for key in ('countryCode', 'country') if selected[key]})
-    entry['region'] = selected['id']
-    with sqlite3.connect(work / 'pois.sqlite') as db:
-        entry['cameraCount'] = db.execute('SELECT count(*) FROM speed_cameras').fetchone()[0]
-    catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + '\n')
-    print(json.dumps({'archive': str(archive), 'catalog': str(catalog_path), 'tag': tag}))
+    regions = []
+    for archive, entry, pois in packages:
+        entry['archive']['url'] = f'https://github.com/{args.repository}/releases/download/{tag}/{archive.name}'
+        entry.update({key: selected[key] for key in ('countryCode', 'country') if selected[key]})
+        entry['region'] = selected['id']
+        with sqlite3.connect(pois) as db:
+            entry['cameraCount'] = db.execute('SELECT count(*) FROM speed_cameras').fetchone()[0]
+        regions.append(entry)
+    catalog_path = args.output / 'regional-catalog.json'
+    catalog_path.write_text(json.dumps({'schemaVersion': 1, 'regions': regions}, ensure_ascii=False, indent=2) + '\n')
+    print(json.dumps({'archives': [str(item[0]) for item in packages], 'catalog': str(catalog_path), 'tag': tag}))
 
 
 def main():
@@ -251,7 +328,7 @@ def main():
     builder.add_argument('--planetiler-jar', type=Path, required=True)
     builder.add_argument('--output', type=Path, required=True)
     builder.add_argument('--index', type=Path)
-    builder.add_argument('--max-input-mib', type=int, default=1024)
+    builder.add_argument('--max-input-mib', type=int, default=2048)
     builder.add_argument('--max-package-mib', type=int, default=500)
     builder.add_argument('--java-heap', default='4g')
     args = parser.parse_args()
