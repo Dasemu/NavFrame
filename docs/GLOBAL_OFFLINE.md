@@ -27,7 +27,7 @@ Discover valid IDs without downloading extracts:
 python3 tools/offline/global-regions.py discover --output build/offline/worldwide-sources.json
 ```
 
-The discovery output describes source availability. The app catalog contains only successfully built packages. Standard hosted runners accept extracts up to 1 GiB and packages below 500 MiB, consistent with the app's archive budget. Choose smaller Geofabrik subregions when an extract exceeds the budget; a future dedicated larger runner can increase the input budget, but the package must remain within the Android installer limit. Input budgets do not guarantee that a runner has enough memory or disk for every extract.
+The discovery output describes source availability. The app catalog contains only successfully built packages. Standard hosted runners accept extracts up to 1 GiB and packages below 500 MiB, consistent with the app's archive budget. Campaigns skip Geofabrik aggregates that only merge regions built on their own (`AGGREGATES` in `campaign.py`: `alps`, `britain-and-ireland`, `dach`, `sea`, `us` and the four `us-*` census regions). Choose smaller Geofabrik subregions when an extract exceeds the budget; a future dedicated larger runner can increase the input budget, but the package must remain within the Android installer limit. Input budgets do not guarantee that a runner has enough memory or disk for every extract.
 
 Local build (Python dependencies and Java 21 required):
 
