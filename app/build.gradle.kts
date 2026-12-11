@@ -15,7 +15,7 @@ android {
         applicationId = "dev.navframe.app"
         minSdk = 26
         targetSdk = 35
-        versionName = "1.0.1"
+        versionName = "1.0.2"
         versionCode = 33
     }
     if (hasReleaseSigning) {
