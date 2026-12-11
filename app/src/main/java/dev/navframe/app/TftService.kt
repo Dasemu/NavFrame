@@ -82,6 +82,13 @@ class TftService : Service() {
     val mapDiagnostic = mutableMapDiagnostic.asStateFlow()
     private var lastMapFailureDiagnostic = "sin fallo registrado"
     private val mapDiagnosticHistory by lazy { MapDiagnosticHistory(applicationContext) }
+    private val riderProfileStore by lazy { RiderProfileStore(applicationContext) }
+    private var riderProfile = RiderProfile()
+    /** One writer at a time, in order, so a clear never races an earlier save. */
+    private val profileIo = Dispatchers.IO.limitedParallelism(1)
+    /** The guided trip being learned from; its pace is shared by every recalculated route. */
+    private class TripLearning(val route: RouteResult, val dayPart: DayPart, val pace: RidePace, var rerouted: Boolean = false)
+    private var tripLearning: TripLearning? = null
     private var mapHistoryWriteFailed = false
     private var mapRenderStarted = 0L
     private var mapRenderStage = MapRenderStage.INITIALIZE
@@ -121,6 +128,11 @@ class TftService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        scope.launch {
+            val loaded = withContext(profileIo) { riderProfileStore.load() }
+            // A trip learned before the file was read is kept rather than overwritten.
+            if (riderProfile.learnedSeconds == 0.0 && riderProfile.tripCount == 0) riderProfile = loaded
+        }
         mutableInterval.value = getSharedPreferences("tft", MODE_PRIVATE).getLong("interval_ms", 1_000).coerceIn(500, 3_000)
         tftZoomOffset = TftCameraPolicy.stepOffset(getSharedPreferences("tft_camera", MODE_PRIVATE).getFloat("zoom_offset", 0f).toDouble(), 0)
         voice = NavigationVoiceController(this).also { controller ->
@@ -351,6 +363,7 @@ class TftService : Service() {
         shownRoute = null
         routePlan = null
         mutableRouteInfo.value = "Ruta detenida"
+        finishTrip(arrived = false)
         guidance = null
         routeDemo = null
         clearNavigation()
@@ -371,6 +384,7 @@ class TftService : Service() {
             cancelRouteRequest()
             shownRoute = null
             routePlan = null
+            finishTrip(arrived = false)
             guidance = null
             routeDemo = null
             mutableRouteInfo.value = "Sin ruta · cambio de modo"
@@ -418,6 +432,7 @@ class TftService : Service() {
             cancelRouteRequest()
             shownRoute = null
             routePlan = null
+            finishTrip(arrived = false)
             guidance = null
             routeDemo = null
             mutableRouteInfo.value = "Sin ruta · cambio de modo"
@@ -553,7 +568,7 @@ class TftService : Service() {
                 val result = if (via.isEmpty()) engine.calculateRoute(origin, destination, options) else engine.calculateRouteThrough(listOf(origin) + via + destination, options)
                 ensureActive()
                 if (generation != preparedGeneration) return@launch
-                routePlan = RoutePlan(result, origin, demoOrigin, options, via = via)
+                routePlan = RoutePlan(personalized(result), origin, demoOrigin, options, via = via)
                 preparedDestinationDirty = false
                 mutableRouteInfo.value = "Vista previa · ${routeSummary(result)}${if (via.isNotEmpty()) " · ${via.size} ${if (via.size == 1) "parada" else "paradas"}" else ""}${if (demoOrigin) " · simulación" else ""}"
                 if (result.hasUnpaved == true) mutableRouteInfo.value += "\nIncluye tramos sin asfaltar."
@@ -704,7 +719,10 @@ class TftService : Service() {
         if (!preview && !plan.demo && !hasGuidanceGpsFix()) { mutableRouteInfo.value = "Espera GPS reciente y preciso antes de iniciar guiado"; return }
         shownRoute = plan
         routePreview = preview
-        guidance = RouteGuidanceTracker(plan.route)
+        finishTrip(arrived = false)
+        val dayPart = currentDayPart()
+        guidance = RouteGuidanceTracker(plan.route, estimate = estimateFor(plan.route, dayPart))
+        tripLearning = if (preview || plan.demo) null else TripLearning(plan.route, dayPart, requireNotNull(guidance).pace)
         routeDemo = RouteDemo(plan.route)
         routeDemoStartedMs = SystemClock.elapsedRealtime()
         reroutePolicy.reset()
@@ -724,8 +742,39 @@ class TftService : Service() {
     private fun routeSummary(route: RouteResult): String {
         val km = route.distanceMeters / 1000.0
         val distance = if (km >= 10) "%d km".format(Math.round(km)) else "%.1f km".format(java.util.Locale("es", "ES"), km)
-        val minutes = (route.durationSeconds + 59) / 60
+        val minutes = (route.shownSeconds + 59) / 60
         return "$distance · ${if (minutes < 60) "$minutes min" else "%d h %02d min".format(minutes / 60, minutes % 60)}"
+    }
+    fun riderProfileEnabled(): Boolean = getSharedPreferences("rider_profile", MODE_PRIVATE).getBoolean("learn", true)
+    fun setRiderProfileEnabled(enabled: Boolean) { getSharedPreferences("rider_profile", MODE_PRIVATE).edit().putBoolean("learn", enabled).apply() }
+    /** "12 viajes · 3,4 h aprendidas", Spain formatting. */
+    fun riderProfileSummary(): String {
+        val hours = riderProfile.learnedSeconds / 3600
+        if (hours < 0.05) return "Aún sin datos · se aprende al rodar con guiado"
+        return "%d %s guardados · %s h aprendidas".format(riderProfile.tripCount, if (riderProfile.tripCount == 1) "viaje" else "viajes", "%.1f".format(java.util.Locale("es", "ES"), hours))
+    }
+    fun clearRiderProfile() {
+        riderProfile = RiderProfile()
+        tripLearning = null
+        scope.launch(profileIo) { riderProfileStore.clear() }
+    }
+    private fun currentDayPart() = DayPart.of(java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY))
+    private fun estimateFor(route: RouteResult, dayPart: DayPart) =
+        if (riderProfileEnabled() && !route.imported) riderProfile.estimate(route, dayPart) else RouteEstimate.NEUTRAL
+    /** Route with the rider's personal time to show; guidance still reads the router's own times. */
+    private fun personalized(route: RouteResult): RouteResult =
+        if (!riderProfileEnabled() || route.imported || route.durationSeconds <= 0) route
+        else riderProfile.estimate(route, currentDayPart()).seconds.let { if (it == route.durationSeconds) route else route.copy(personalSeconds = it) }
+    /** Add the trip's riding to the profile once, when guidance ends or arrives. */
+    private fun finishTrip(arrived: Boolean) {
+        val trip = tripLearning ?: return
+        tripLearning = null
+        if (!riderProfileEnabled() || trip.pace.tripSeconds < MIN_LEARNED_TRIP_SECONDS) return
+        riderProfile.learn(trip.dayPart, trip.pace.tripRouterSeconds, trip.pace.tripActualSeconds)
+        if (arrived && !trip.rerouted && !trip.route.imported) riderProfile.record(TripRecord(trip.route.geometry.first(), trip.route.geometry.last(),
+            trip.route.distanceMeters, trip.route.durationSeconds, trip.pace.tripSeconds.toInt(), trip.dayPart))
+        val json = riderProfile.toJson()
+        scope.launch(profileIo) { riderProfileStore.save(json) }
     }
     fun stopRoute() {
         cameraJob?.cancel(); cameraJob = null
@@ -734,6 +783,7 @@ class TftService : Service() {
         previewJob?.cancel()
         rerouteJob?.cancel()
         rerouteJob = null
+        finishTrip(arrived = false)
         guidance = null
         routeDemo = null
         cancelRouteRequest()
@@ -757,6 +807,7 @@ class TftService : Service() {
         val guided = if (demo) state.copy(route = plan.route) else {
             val fix = lastGpsFix ?: return state.copy(route = plan.route, navigationStatus = NavigationStatus.GPS_LOST)
             requireNotNull(guidance).update(fix, SystemClock.elapsedRealtime(), System.currentTimeMillis(), SystemClock.elapsedRealtime() - lastGpsElapsed)
+                .also { if (it.navigationStatus == NavigationStatus.ARRIVED) finishTrip(arrived = true) }
         }
         if (!demo && plan.route.imported) trackImportedProgress(plan, guided)
         return if (rerouteJob?.isActive == true && guided.navigationStatus != NavigationStatus.GPS_LOST) guided.copy(navigationStatus = NavigationStatus.REROUTING, nextManeuver = null, distanceToNextManeuverMeters = null, remainingDistanceMeters = null, etaEpochMillis = null) else guided
@@ -823,12 +874,13 @@ class TftService : Service() {
                     else engine.calculateRouteThrough(listOf(fix.position) + remainingVia + destination, plan.options)
                 ensureActive()
                 if (epoch != navigationEpoch || generation != routeGeneration || shownRoute !== plan) return@launch
-                val replacement = RoutePlan(result, fix.position, false, plan.options, rejoin, via = if (rejoin == null) remainingVia else emptyList())
+                val replacement = RoutePlan(personalized(result), fix.position, false, plan.options, rejoin, via = if (rejoin == null) remainingVia else emptyList())
                 // A new base starts where the rider rejoins: the route has been reached.
                 if (rejoin != null && rejoin !== plan.importedBase) { importedProgressMeters = 0.0; approachDone = true }
                 shownRoute = replacement
                 if (!preparedDestinationDirty && routePlan === plan) routePlan = replacement
-                guidance = RouteGuidanceTracker(result)
+                tripLearning?.rerouted = true
+                guidance = RouteGuidanceTracker(result, pace = guidance?.pace ?: RidePace(), estimate = estimateFor(result, tripLearning?.dayPart ?: currentDayPart()))
                 rerouteFailures = 0
                 mutableRouteInfo.value = "Ruta recalculada · guiado GPS activo"
             } catch (cancelled: CancellationException) {
@@ -1100,6 +1152,8 @@ class TftService : Service() {
     }
     companion object {
         private const val ONLINE_RETRY_MS = 30_000L
+        /** Shorter guided rides say too little about the rider's pace to keep. */
+        private const val MIN_LEARNED_TRIP_SECONDS = 120.0
         const val ACTION_REAL = "dev.navframe.CONNECT_REAL"
         const val ACTION_GPS = "dev.navframe.START_GPS"
         const val ACTION_MAP_GPS = "dev.navframe.START_MAP_GPS"

@@ -25,9 +25,66 @@ data class GuidanceConfig(
 /** Raw imported traces carry no travel time; road-routed imports keep the server's estimate. */
 val RouteResult.hasEta: Boolean get() = !imported || durationSeconds > 0
 
+/**
+ * How the rider's real pace compares with the router's travel-time estimate, learned while riding.
+ * [factor] multiplies the router's remaining time: below 1 the rider is faster than the estimate.
+ * Recent riding weighs more (decay over [memorySeconds] of expected travel), and the factor starts
+ * at 1 and only moves fully to the observed ratio after [warmupSeconds] of expected travel.
+ * Pass the same instance to the tracker of a recalculated route so the trip keeps what it learned.
+ */
+class RidePace(
+    private val warmupSeconds: Double = 180.0,
+    private val memorySeconds: Double = 900.0,
+    private val minFactor: Double = 0.4,
+    private val maxFactor: Double = 1.6,
+) {
+    init { require(warmupSeconds > 0 && memorySeconds > 0 && minFactor > 0 && maxFactor >= minFactor) }
+    private var actual = 0.0
+    private var expected = 0.0
+    private var observedExpected = 0.0
+    private val tripRouter = DoubleArray(PaceBands.COUNT)
+    private val tripActual = DoubleArray(PaceBands.COUNT)
+    /** Router seconds per [PaceBands] band ridden on this trip, for the rider's profile. */
+    val tripRouterSeconds: DoubleArray get() = tripRouter.copyOf()
+    /** Real seconds per band on this trip; long stops are left out. */
+    val tripActualSeconds: DoubleArray get() = tripActual.copyOf()
+    /** Real riding time of the whole trip, long stops left out. */
+    val tripSeconds: Double get() = tripActual.sum()
+    /** Record a stretch on the router's own time (not the personal estimate) for the profile. */
+    fun recordTrip(band: Int, routerSeconds: Double, actualSeconds: Double) {
+        if (band !in 0 until PaceBands.COUNT || !routerSeconds.isFinite() || !actualSeconds.isFinite() || routerSeconds < 0 || actualSeconds < 0) return
+        tripRouter[band] += routerSeconds
+        tripActual[band] += actualSeconds
+    }
+    /** [expectedSeconds]: router time for the stretch just ridden; [actualSeconds]: time it really took. */
+    fun observe(expectedSeconds: Double, actualSeconds: Double) {
+        if (!expectedSeconds.isFinite() || !actualSeconds.isFinite() || expectedSeconds < 0 || actualSeconds < 0) return
+        val decay = exp(-expectedSeconds / memorySeconds)
+        actual = actual * decay + actualSeconds
+        expected = expected * decay + expectedSeconds
+        observedExpected += expectedSeconds
+    }
+    val factor: Double get() {
+        if (expected <= 0.0) return 1.0
+        val ratio = (actual / expected).coerceIn(minFactor, maxFactor)
+        val weight = (observedExpected / warmupSeconds).coerceAtMost(1.0)
+        return 1.0 + (ratio - 1.0) * weight
+    }
+}
+
 /** Stateful projection/progress for one route. Create another tracker when replacing the route. */
-class RouteGuidanceTracker(private val route: RouteResult, private val config: GuidanceConfig = GuidanceConfig()) {
-    private val line = RouteLine(route)
+class RouteGuidanceTracker(
+    private val route: RouteResult,
+    private val config: GuidanceConfig = GuidanceConfig(),
+    /** Pace learned so far on this trip; shared across recalculated routes. */
+    val pace: RidePace = RidePace(),
+    /** The rider's personal time for this route; the in-trip pace corrects on top of it. */
+    estimate: RouteEstimate = RouteEstimate.NEUTRAL,
+) {
+    private val line = RouteLine(route, estimate)
+    private var paceProgress: Double? = null
+    private var paceNow = 0L
+    private var stillMs = 0L
     private var progress = 0.0
     /** Metres reached along the route; frozen while off route. */
     val progressMeters: Double get() = progress
@@ -125,7 +182,31 @@ class RouteGuidanceTracker(private val route: RouteResult, private val config: G
         arrived = arrival.observe(close, distinct, nowMs, config.arrivalFixes, config.arrivalDurationMs)
         if (arrived) return remember(base.copy(speed = 0f, remainingDistanceMeters = 0,
             etaEpochMillis = if (!route.hasEta) null else epochMs, navigationStatus = NavigationStatus.ARRIVED))
-        return remember(line.guidedState(base, progress, epochMs))
+        observePace(base.speed, nowMs)
+        return remember(line.guidedState(base, progress, epochMs, pace.factor))
+    }
+
+    /** Compare real time with the router's time between on-route fixes; gaps and long stops are skipped. */
+    private fun observePace(speed: Float, nowMs: Long) {
+        val from = paceProgress
+        val elapsedMs = nowMs - paceNow
+        paceProgress = progress
+        paceNow = nowMs
+        if (route.durationSeconds <= 0 || from == null || elapsedMs !in 0..config.maxFixAgeMs) { stillMs = 0; return }
+        val expected = line.personalSecondsAt(progress) - line.personalSecondsAt(from)
+        val router = line.expectedSecondsAt(progress) - line.expectedSecondsAt(from)
+        val band = line.bandAt(progress)
+        if (speed < STILL_SPEED_MPS) { stillMs += elapsedMs; pace.observe(expected, 0.0); pace.recordTrip(band, router, 0.0); return }
+        // A traffic light is part of the ride; a stop for fuel or a photo is not.
+        val stop = if (stillMs > MAX_COUNTED_STOP_MS) 0L else stillMs
+        stillMs = 0
+        pace.observe(expected, (elapsedMs + stop) / 1000.0)
+        pace.recordTrip(band, router, (elapsedMs + stop) / 1000.0)
+    }
+
+    private companion object {
+        const val STILL_SPEED_MPS = 1.0f
+        const val MAX_COUNTED_STOP_MS = 120_000L
     }
 }
 
@@ -286,10 +367,16 @@ private class SustainedFixes {
     fun reset() { since = null; count = 0; confirmed = false }
 }
 
-private class RouteLine(private val route: RouteResult) {
+private class RouteLine(private val route: RouteResult, private val estimate: RouteEstimate = RouteEstimate.NEUTRAL) {
     val cumulative: DoubleArray
     val total: Double
     private val indexed: List<Pair<Maneuver, Double>>
+    /** Router travel time from the start to each geometry point, spread by each maneuver's own time. */
+    private val expectedSeconds: DoubleArray
+    /** The same, with the rider's personal factor for each segment's speed band. */
+    private val personalSeconds: DoubleArray
+    /** [PaceBands] band of the segment ending at each geometry index. */
+    private val bands: IntArray
     init {
         require(route.geometry.size >= 2 && route.geometry.all(::validPoint)) { "Invalid guidance geometry" }
         cumulative = DoubleArray(route.geometry.size)
@@ -311,7 +398,47 @@ private class RouteLine(private val route: RouteResult) {
                     previous.first.type == ROUNDABOUT_EXIT_TYPE && at - previous.second <= ROUNDABOUT_APPROACH_METERS)
             }
         }
+        expectedSeconds = expectedTimeProfile()
+        bands = IntArray(route.geometry.size)
+        personalSeconds = DoubleArray(route.geometry.size)
+        for (i in 1 until route.geometry.size) {
+            val length = cumulative[i] - cumulative[i - 1]
+            val seconds = expectedSeconds[i] - expectedSeconds[i - 1]
+            bands[i] = if (seconds > 0) PaceBands.of(length / seconds * 3.6) else bands[i - 1]
+            personalSeconds[i] = personalSeconds[i - 1] + seconds * estimate.factor(bands[i])
+        }
     }
+    private fun expectedTimeProfile(): DoubleArray {
+        val n = route.geometry.size
+        // Seconds per metre for each segment ending at index i; NaN where no maneuver covers it.
+        val rate = DoubleArray(n) { Double.NaN }
+        for (maneuver in route.maneuvers) {
+            val begin = maneuver.beginShapeIndex ?: continue
+            val end = maneuver.endShapeIndex ?: continue
+            val length = cumulative[end] - cumulative[begin]
+            if (end <= begin || length <= 0 || maneuver.durationSeconds <= 0) continue
+            for (i in begin + 1..end) rate[i] = maneuver.durationSeconds / length
+        }
+        val profile = DoubleArray(n)
+        val average = route.durationSeconds / total
+        for (i in 1 until n) profile[i] = profile[i - 1] + (cumulative[i] - cumulative[i - 1]) * rate[i].takeUnless { it.isNaN() }.let { it ?: average }
+        // Keep the summary's total, which also counts turn costs the maneuvers may round away.
+        val scale = if (profile.last() > 0) route.durationSeconds / profile.last() else 0.0
+        for (i in profile.indices) profile[i] *= scale
+        return profile
+    }
+    private fun segmentAt(progress: Double): Int =
+        (1 until cumulative.size).firstOrNull { cumulative[it] >= progress } ?: cumulative.lastIndex
+    private fun interpolate(profile: DoubleArray, progress: Double): Double {
+        val at = progress.coerceIn(0.0, total)
+        val end = segmentAt(at)
+        val segment = cumulative[end] - cumulative[end - 1]
+        val fraction = if (segment <= 0) 1.0 else (at - cumulative[end - 1]) / segment
+        return profile[end - 1] + (profile[end] - profile[end - 1]) * fraction
+    }
+    fun expectedSecondsAt(progress: Double): Double = interpolate(expectedSeconds, progress)
+    fun personalSecondsAt(progress: Double): Double = interpolate(personalSeconds, progress)
+    fun bandAt(progress: Double): Int = bands[segmentAt(progress.coerceIn(0.0, total))]
     data class Projection(val distance: Double, val local: Double?, val localDistance: Double)
     fun project(point: GeoPoint, previous: Double, forwardAllowance: Double): Projection {
         var nearestDistance = Double.POSITIVE_INFINITY
@@ -349,7 +476,7 @@ private class RouteLine(private val route: RouteResult) {
         }
         return Projection(nearestDistance, localProgress, localDistance)
     }
-    fun guidedState(base: NavigationState, progress: Double, epochMs: Long): NavigationState {
+    fun guidedState(base: NavigationState, progress: Double, epochMs: Long, paceFactor: Double = 1.0): NavigationState {
         val nextIndex = indexed.indexOfFirst { (_, at) -> at + 5 >= progress }
         var next = indexed.getOrNull(nextIndex)
         // Valhalla often puts a short bear/turn on the slip road just before a roundabout. Announce
@@ -359,7 +486,7 @@ private class RouteLine(private val route: RouteResult) {
             maneuverDirection(next.first.type) !in setOf(ManeuverDirection.ROUNDABOUT, ManeuverDirection.UTURN, ManeuverDirection.ARRIVAL) &&
             following.second - next.second <= ROUNDABOUT_APPROACH_METERS) next = following
         val remaining = (total - progress).coerceAtLeast(0.0)
-        val etaMs = (route.durationSeconds * 1000.0 * remaining / total).roundToLong()
+        val etaMs = ((personalSeconds.last() - personalSecondsAt(progress)).coerceAtLeast(0.0) * paceFactor * 1000.0).roundToLong()
         return base.copy(nextManeuver = next?.first,
             distanceToNextManeuverMeters = next?.let { (it.second - progress).coerceAtLeast(0.0).roundToInt() },
             remainingDistanceMeters = remaining.roundToInt(), etaEpochMillis = if (!route.hasEta) null else saturatedAdd(epochMs, etaMs),
@@ -382,7 +509,7 @@ private class RouteLine(private val route: RouteResult) {
         return position to bearing
     }
 }
-private fun validPoint(point: GeoPoint) = point.latitude.isFinite() && point.longitude.isFinite() &&
+internal fun validPoint(point: GeoPoint) = point.latitude.isFinite() && point.longitude.isFinite() &&
     point.latitude in -90.0..90.0 && point.longitude in -180.0..180.0
 private fun wrappedLongitude(value: Double): Double = ((value + 180) % 360 + 360) % 360 - 180
 /** Farther than this from an imported route's first point, a road leg to it is prepended on start. */
@@ -436,7 +563,7 @@ fun rejoinRemainder(route: RouteResult, position: GeoPoint, fromMeters: Double, 
         durationSeconds = (route.durationSeconds * share).roundToInt(),
     )
 }
-private fun earthDistance(a: GeoPoint, b: GeoPoint): Double {
+internal fun earthDistance(a: GeoPoint, b: GeoPoint): Double {
     val lat1 = Math.toRadians(a.latitude); val lat2 = Math.toRadians(b.latitude)
     val dlat = lat2 - lat1; val dlon = Math.toRadians(wrappedLongitude(b.longitude - a.longitude))
     val square = sin(dlat / 2).pow(2) + cos(lat1) * cos(lat2) * sin(dlon / 2).pow(2)
