@@ -147,7 +147,7 @@ class TftService : Service() {
         if (!radarsEnabled() ||
             shownRoute?.demo != false || routePreview || state.navigationStatus != NavigationStatus.NAVIGATING || state.route == null) {
             cameraJob?.cancel(); cameraJob = null
-                speedCameraAlerts.reset(); mutableRadarAlert.value = null
+            speedCameraAlerts.reset(); mutableRadarAlert.value = null
             return
         }
         if (cameraJob?.isActive == true || now < cameraCheckAt) return
@@ -830,7 +830,7 @@ class TftService : Service() {
                 if (rejoin != null && rejoin !== plan.importedBase) { importedProgressMeters = 0.0; approachDone = true }
                 shownRoute = replacement
                 if (!preparedDestinationDirty && routePlan === plan) routePlan = replacement
-                guidance = RouteGuidanceTracker(result)
+                guidance = RouteGuidanceTracker(result, pace = guidance?.pace ?: RidePace())
                 rerouteFailures = 0
                 mutableRouteInfo.value = "Ruta recalculada · guiado GPS activo"
             } catch (cancelled: CancellationException) {
