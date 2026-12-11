@@ -297,6 +297,31 @@ class RouteGuidanceTest {
         assertEquals(NavigationStatus.NAVIGATING, next.navigationStatus)
     }
 
+    @Test fun `short turn just before a roundabout announces the roundabout early`() {
+        // ~0, 445, 489, 600 m along the equator: bear right 44 m before entering the roundabout.
+        val points = listOf(GeoPoint(0.0, 0.0), GeoPoint(0.0, 0.004), GeoPoint(0.0, 0.0044), GeoPoint(0.0, 0.0054))
+        fun withBearing(gap: Int) = RouteResult(points.take(1) + GeoPoint(0.0, 0.0044 - gap / 111_195.0) + points.drop(2), listOf(
+            Maneuver("Start", 0, 1, 0, 1), Maneuver("Bear right", 0, 9, 1, 2),
+            Maneuver("Roundabout", 0, 26, 2, 3, roundaboutExitCount = 3), Maneuver("Arrive", 0, 4, 3, 3)), 600, 60)
+        val near = RouteGuidanceTracker(withBearing(44)).update(fix(lon = 0.001), 0, 0)
+        assertEquals("Roundabout", near.nextManeuver!!.instruction)
+        assertEquals(378, near.distanceToNextManeuverMeters!!)
+        // A turn well before the roundabout is still its own instruction.
+        assertEquals("Bear right", RouteGuidanceTracker(withBearing(200)).update(fix(lon = 0.001), 0, 0).nextManeuver!!.instruction)
+    }
+
+    @Test fun `bear right just after a roundabout exit is a carriageway split and is skipped`() {
+        // Exit at ~111 m, "Siga por la derecha" 30 m later (dropped), next roundabout at ~445 m.
+        val points = listOf(GeoPoint(0.0, 0.0), GeoPoint(0.0, 0.001), GeoPoint(0.0, 0.00127), GeoPoint(0.0, 0.004), GeoPoint(0.0, 0.005))
+        fun route(bearAt: Int) = RouteResult(points.take(2) + GeoPoint(0.0, 0.001 + bearAt / 111_195.0) + points.drop(3), listOf(
+            Maneuver("Start", 0, 1, 0, 1), Maneuver("Exit", 0, 27, 1, 2), Maneuver("Bear right", 0, 9, 2, 3),
+            Maneuver("Roundabout", 0, 26, 3, 4), Maneuver("Arrive", 0, 4, 4, 4)), 556, 60)
+        val afterExit = RouteGuidanceTracker(route(30)).update(fix(lon = 0.00105), 0, 0)
+        assertEquals("Roundabout", afterExit.nextManeuver!!.instruction)
+        // Further from the exit it is a real instruction.
+        assertEquals("Bear right", RouteGuidanceTracker(route(150)).update(fix(lon = 0.00105), 0, 0).nextManeuver!!.instruction)
+    }
+
     @Test fun `maneuver arrows use type rather than translated prose`() {
         assertEquals(ManeuverDirection.LEFT, maneuverDirection(15))
         assertEquals(ManeuverDirection.RIGHT, maneuverDirection(10))
