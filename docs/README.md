@@ -18,6 +18,7 @@
 - [Historical regional maps/POI rollout plan](REGIONAL_MAPS_PLAN.md)
 - [Routing and guidance limits](ROUTING.md)
 - [Explicit geocoding and Nominatim policy](GEOCODING.md)
+- [Pre-ride weather warning along the route](WEATHER.md)
 - [MapLibre Native research](MAPLIBRE_RESEARCH.md)
 - [OsmAnd licensing and UX research](OSMAND_RESEARCH.md)
 

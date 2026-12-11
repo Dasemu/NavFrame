@@ -101,6 +101,30 @@ class MapFrameComposer {
                     }
                 }
                 if (mode == NavigationMode.MAP_DEMO) text("DEMO", CARD_RIGHT - 34f, CARD_BOTTOM + 14f, 11f, Color.YELLOW)
+                state.speedCamera?.let { camera ->
+                    // Speed-camera banner right under the maneuver card, so it never hides the turn or the distance.
+                    val top = if (warning != null) CARD_TOP + 38f else CARD_BOTTOM + 5f
+                    val bottom = top + RADAR_HEIGHT
+                    paint.apply { color = dark; style = Paint.Style.FILL }
+                    canvas.drawRoundRect(CARD_LEFT, top, CARD_RIGHT, bottom, 8f, 8f, paint)
+                    paint.apply { color = RADAR_RED; style = Paint.Style.STROKE; strokeWidth = 2f }
+                    canvas.drawRoundRect(CARD_LEFT + 1f, top + 1f, CARD_RIGHT - 1f, bottom - 1f, 8f, 8f, paint)
+                    var textLeft = CARD_LEFT + 10f
+                    camera.maxSpeedKmh?.let { limit ->
+                        // Speed-limit sign: white disc, red ring, the limit in black.
+                        val radius = RADAR_HEIGHT / 2f - 3f
+                        val cx = CARD_LEFT + 6f + radius; val cy = (top + bottom) / 2f
+                        paint.apply { color = Color.WHITE; style = Paint.Style.FILL }
+                        canvas.drawCircle(cx, cy, radius, paint)
+                        paint.apply { color = RADAR_RED; style = Paint.Style.STROKE; strokeWidth = 3.5f }
+                        canvas.drawCircle(cx, cy, radius - 1.75f, paint)
+                        paint.apply { style = Paint.Style.FILL; textAlign = Paint.Align.CENTER }
+                        text("$limit", cx, cy + 4.5f, if (limit >= 100) 11f else 13f, Color.BLACK)
+                        paint.textAlign = Paint.Align.LEFT
+                        textLeft = cx + radius + 7f
+                    }
+                    text(fitted("Radar a ${camera.distanceMeters} m", 17f, CARD_RIGHT - textLeft - 8f), textLeft, (top + bottom) / 2f + 6f, 17f)
+                }
             } else if (preview) {
                 val route = requireNotNull(state.route)
                 val summary = if (route.imported && route.maneuvers.isEmpty()) "GPX · %.1f km · seguir trazado".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0) else "PREVIA · %.1f km · %d min".format(java.util.Locale.ROOT, route.distanceMeters / 1000.0, (route.shownSeconds + 59) / 60)
@@ -301,6 +325,8 @@ class MapFrameComposer {
         private const val CARD_BOTTOM = 62f
         private const val WARNING_CARD_LEFT = WIDTH - 330f
         private val CARD_COLOR = Color.rgb(22, 128, 84)
+        private val RADAR_RED = Color.rgb(222, 35, 35)
+        private const val RADAR_HEIGHT = 30f
         private const val TRIP_PANEL_WIDTH = 168f
         private const val TRIP_PANEL_HEIGHT = 46
         private const val SPEED_RADIUS = 19f
