@@ -3,6 +3,11 @@ name: Release
 # Every bump on main is tagged vX.Y.Z by version.yml; each tag builds the signed production APK
 # and publishes it as a GitHub release. The release tag is `app-vX.Y.Z-build-N-<sha12>`, the format
 # the in-app updater (AppUpdater.kt) looks for; the APK, SHA256SUMS.txt and build-info.json are attached.
+# Release notes come from docs/releases/X.Y.Z.md (falls back to GitHub's generated notes if missing).
+#
+# N is BUILD_OFFSET + github.run_number. This workflow's run counter restarted at 1 when the release
+# flow moved here, while the previous workflow had already published build 79 (versionCode 1000079).
+# The updater picks the highest N and only installs a higher versionCode, so N must never go back.
 
 on:
   push:
@@ -10,6 +15,9 @@ on:
 
 permissions:
   contents: write
+
+env:
+  BUILD_OFFSET: 100
 
 jobs:
   release:
@@ -51,26 +59,40 @@ jobs:
           NAVFRAME_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          VERSION_CODE=$((1000000 + GITHUB_RUN_NUMBER))
+          BUILD=$((BUILD_OFFSET + GITHUB_RUN_NUMBER))
+          VERSION_CODE=$((1000000 + BUILD))
           ./gradlew --no-daemon --max-workers=4 :app:assembleRelease :app:lintRelease -PnavframeVersionCode="$VERSION_CODE"
           SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/release/app-release.apk
           version="${GITHUB_REF_NAME#v}"
-          tag="app-v${version}-build-${GITHUB_RUN_NUMBER}-${GITHUB_SHA::12}"
-          mkdir -p dist
-          cp app/build/outputs/apk/release/app-release.apk "dist/navframe-$tag.apk"
-          (cd dist && sha256sum "navframe-$tag.apk" > SHA256SUMS.txt)
+          tag="app-v${version}-build-${BUILD}-${GITHUB_SHA::12}"
+          # Not the repository's dist/ folder: it holds tracked offline-region packages.
+          out="$RUNNER_TEMP/release-assets"
+          mkdir -p "$out"
+          cp app/build/outputs/apk/release/app-release.apk "$out/navframe-$tag.apk"
+          (cd "$out" && sha256sum "navframe-$tag.apk" > SHA256SUMS.txt)
           printf '{"versionName": "%s", "versionCode": %s, "commit": "%s", "runNumber": %s}\n' \
-            "$version" "$VERSION_CODE" "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" > dist/build-info.json
+            "$version" "$VERSION_CODE" "$GITHUB_SHA" "$GITHUB_RUN_NUMBER" > "$out/build-info.json"
           echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "RELEASE_BUILD=$BUILD" >> "$GITHUB_ENV"
+          echo "RELEASE_ASSETS=$out" >> "$GITHUB_ENV"
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          notes_file="docs/releases/$version.md"
+          if [[ -f "$notes_file" ]]; then
+            notes=(--notes-file "$notes_file")
+          else
+            echo "::warning::$notes_file not found; using GitHub's generated notes"
+            notes=(--generate-notes)
+          fi
           gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \
-            --title "NavFrame ${GITHUB_REF_NAME#v} - build $GITHUB_RUN_NUMBER" --generate-notes dist/*
+            --title "NavFrame $version - build $RELEASE_BUILD" "${notes[@]}" \
+            "$RELEASE_ASSETS/navframe-$RELEASE_TAG.apk" "$RELEASE_ASSETS/SHA256SUMS.txt" "$RELEASE_ASSETS/build-info.json"
 
       - name: Remove temporary signing key
         if: always()
