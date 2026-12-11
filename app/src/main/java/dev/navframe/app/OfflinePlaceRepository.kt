@@ -130,6 +130,7 @@ class OfflinePlaceRepository(context: Context) {
             val longitudeDelta = delta / cos(Math.toRadians(center.latitude)).coerceAtLeast(0.01)
             for ((source, manifest) in sources) {
                 currentCoroutineContext().ensureActive()
+                if (manifest != null && !SpeedCameraPolicy.allowed(manifest.source.extractUrl)) continue
                 SQLiteDatabase.openDatabase(source.path, null, SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS).use { db ->
                     val hasCameras = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='speed_cameras'", null).use { it.moveToFirst() }
                     // camera_schema 2 adds `maxspeed` (km/h); schema 1 packs have no limit to show.

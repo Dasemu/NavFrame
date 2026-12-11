@@ -75,3 +75,16 @@ private fun cameraBearing(a: GeoPoint, b: GeoPoint): Double {
     val latA = Math.toRadians(a.latitude); val latB = Math.toRadians(b.latitude)
     return (Math.toDegrees(atan2(sin(lon) * cos(latB), cos(latA) * sin(latB) - sin(latA) * cos(latB) * cos(lon))) + 360) % 360
 }
+
+/**
+ * Regions where warning about fixed speed-camera locations while driving is forbidden or restricted
+ * (France: Code de la route R413-15; Germany: StVO §23 (1c); Switzerland: SVG Art. 98a). Cameras from
+ * packs built from these Geofabrik extracts are never loaded, whatever the setting says.
+ */
+object SpeedCameraPolicy {
+    private val blocked = setOf("europe/france", "europe/germany", "europe/switzerland")
+    fun allowed(extractUrl: String): Boolean {
+        val path = extractUrl.substringAfter("://", "").substringAfter('/').lowercase()
+        return blocked.none { path == it || path.startsWith("$it/") || path.startsWith("$it-") }
+    }
+}

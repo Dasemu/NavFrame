@@ -54,4 +54,12 @@ class SpeedCameraTest {
         engine.update(fix(43.0001),listOf(camera),1000,route=route)
         assertNull(engine.track(fix(43.001), 2000, fixAgeMs = 20_000))
     }
+    @Test fun policyBlocksCountriesThatForbidCameraWarnings() {
+        assertFalse(SpeedCameraPolicy.allowed("https://download.geofabrik.de/europe/france/alsace-latest.osm.pbf"))
+        assertFalse(SpeedCameraPolicy.allowed("https://download.geofabrik.de/europe/germany-latest.osm.pbf"))
+        assertFalse(SpeedCameraPolicy.allowed("https://download.geofabrik.de/europe/switzerland-260901.osm.pbf"))
+        assertTrue(SpeedCameraPolicy.allowed("https://download.geofabrik.de/europe/spain/asturias-latest.osm.pbf"))
+        assertTrue(SpeedCameraPolicy.allowed("https://download.geofabrik.de/europe/united-kingdom-latest.osm.pbf"))
+        assertTrue(SpeedCameraPolicy.allowed("https://download.geofabrik.de/north-america/us/california-latest.osm.pbf"))
+    }
 }
