@@ -165,6 +165,13 @@ class RouteDemo(private val route: RouteResult, private val speedMetersPerSecond
     }
 }
 
+/** Valhalla RoundaboutEnter. A maneuver this close before it is announced as the roundabout (or after its exit, dropped). */
+private const val ROUNDABOUT_ENTER_TYPE = 26
+private const val ROUNDABOUT_APPROACH_METERS = 60.0
+/** Valhalla RoundaboutExit, and the bear/keep types that right after it only mark a carriageway split. */
+private const val ROUNDABOUT_EXIT_TYPE = 27
+private val CARRIAGEWAY_SPLIT_TYPES = setOf(9, 16, 22, 23, 24)
+
 enum class ManeuverDirection { LEFT, RIGHT, STRAIGHT, UTURN, ROUNDABOUT, ARRIVAL, UNKNOWN }
 
 /**
@@ -295,7 +302,15 @@ private class RouteLine(private val route: RouteResult) {
             val end = maneuver.endShapeIndex ?: return@mapNotNull null
             require(begin in route.geometry.indices && end in begin until route.geometry.size) { "Invalid guidance maneuver index" }
             if (maneuver.type != null && maneuver.type in 1..3) null else maneuver to cumulative[begin]
-        }.sortedBy { it.second }
+        }.sortedBy { it.second }.let { all ->
+            // Leaving a roundabout onto a dual carriageway, Valhalla adds a bear/keep where the road
+            // splits ("Siga por la derecha"); the other branch is the oncoming carriageway, so drop it.
+            all.filterIndexed { i, (maneuver, at) ->
+                val previous = all.getOrNull(i - 1)
+                !(maneuver.type in CARRIAGEWAY_SPLIT_TYPES && previous != null &&
+                    previous.first.type == ROUNDABOUT_EXIT_TYPE && at - previous.second <= ROUNDABOUT_APPROACH_METERS)
+            }
+        }
     }
     data class Projection(val distance: Double, val local: Double?, val localDistance: Double)
     fun project(point: GeoPoint, previous: Double, forwardAllowance: Double): Projection {
@@ -335,7 +350,14 @@ private class RouteLine(private val route: RouteResult) {
         return Projection(nearestDistance, localProgress, localDistance)
     }
     fun guidedState(base: NavigationState, progress: Double, epochMs: Long): NavigationState {
-        val next = indexed.firstOrNull { (_, at) -> at + 5 >= progress }
+        val nextIndex = indexed.indexOfFirst { (_, at) -> at + 5 >= progress }
+        var next = indexed.getOrNull(nextIndex)
+        // Valhalla often puts a short bear/turn on the slip road just before a roundabout. Announce
+        // the roundabout itself from the start, not a stray turn that only switches on entry.
+        val following = indexed.getOrNull(nextIndex + 1)
+        if (next != null && following != null && following.first.type == ROUNDABOUT_ENTER_TYPE &&
+            maneuverDirection(next.first.type) !in setOf(ManeuverDirection.ROUNDABOUT, ManeuverDirection.UTURN, ManeuverDirection.ARRIVAL) &&
+            following.second - next.second <= ROUNDABOUT_APPROACH_METERS) next = following
         val remaining = (total - progress).coerceAtLeast(0.0)
         val etaMs = (route.durationSeconds * 1000.0 * remaining / total).roundToLong()
         return base.copy(nextManeuver = next?.first,
