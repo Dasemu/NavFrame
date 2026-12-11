@@ -43,6 +43,10 @@ GitHub Actions uploads a debug APK artifact for pushes to `development`. Pushes 
 
 Choose **☰ → Cargar ruta GPX** to load a standard GPX route or track and start following it once precise GPS is available. Imported traces retain their geometry without online recalculation or invented turn announcements. See [GPX import](docs/IMPORTED_ROUTES.md).
 
+## Fuel stations
+
+Tap **⛽** on the map to list nearby fuel stations, cheapest and open first, with official prices in Spain, France, Austria and Germany (own Tankerkönig key) and OpenStreetMap stations elsewhere. Tap a station to go there or **+** to add it as a stop. See [Fuel stations](docs/FUEL.md).
+
 ## Documentation
 
 - [Documentation index](docs/README.md)
@@ -50,6 +54,7 @@ Choose **☰ → Cargar ruta GPX** to load a standard GPX route or track and sta
 - [Offline maps and regional packages](docs/OFFLINE.md)
 - [Worldwide region build and publication](docs/GLOBAL_OFFLINE.md)
 - [Routing and geocoding service limits](docs/ROUTING.md) and [search policy](docs/GEOCODING.md)
+- [Fuel stations](docs/FUEL.md)
 - [Voice directions](docs/VOICE.md) and [fixed camera advisories](docs/RADARS.md)
 - [Licenses and attribution](docs/LICENSING.md)
 - [Testing and physical validation record](docs/TESTING.md)
