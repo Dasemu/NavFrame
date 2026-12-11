@@ -21,6 +21,8 @@ class TftService : Service() {
     private var preparedGeneration = 0L
     internal var routingEngineFactory: (String) -> RoutingEngine = { ValhallaRoutingEngine(it, "dev.navframe.app/${BuildConfig.VERSION_NAME}", language = { NavigationVoicePreferences.language(this).tag }) }
     internal var mapRenderOverride: (suspend (NavigationState, NavigationMode) -> TftFrame)? = null
+    internal var weatherFetcher: suspend (String) -> String = { OpenMeteoClient().get(it) }
+    private var weatherJob: Job? = null
     private var routePlan: RoutePlan? = null
     private var preparedDestinationDirty = false
     private var shownRoute: RoutePlan? = null
@@ -71,6 +73,9 @@ class TftService : Service() {
     private var cameraCheckAt = 0L
     private val mutableRadarAlert = MutableStateFlow<String?>(null)
     val radarAlert = mutableRadarAlert.asStateFlow()
+    private val mutableRouteWeather = MutableStateFlow<String?>(null)
+    /** Pre-ride weather summary for the prepared route; null while hidden or switched off. */
+    val routeWeather = mutableRouteWeather.asStateFlow()
     private val mutableVoiceEnabled = MutableStateFlow(true)
     val voiceEnabled = mutableVoiceEnabled.asStateFlow()
     private val mutableVoiceStatus = MutableStateFlow("Voz: preparando motor español")
@@ -536,6 +541,7 @@ class TftService : Service() {
     /** Prepared requests never clear the active route/tracker; Start/Stop are the explicit swap points. */
     fun invalidateRoutePlan() {
         previewJob?.cancel()
+        weatherJob?.cancel(); weatherJob = null; mutableRouteWeather.value = null
         if (routePreview && shownRoute != null) {
             shownRoute = null
             latestNavigationState = latestNavigationState.copy(route = null, nextManeuver = null, distanceToNextManeuverMeters = null, remainingDistanceMeters = null, etaEpochMillis = null, navigationStatus = NavigationStatus.IDLE)
@@ -576,6 +582,7 @@ class TftService : Service() {
                 mutableRouteInfo.value = "Vista previa · ${routeSummary(result)}${if (via.isNotEmpty()) " · ${via.size} ${if (via.size == 1) "parada" else "paradas"}" else ""}${if (demoOrigin) " · simulación" else ""}"
                 if (result.hasUnpaved == true) mutableRouteInfo.value += "\nIncluye tramos sin asfaltar."
                 showPreparedPreview()
+                if (!demoOrigin) checkRouteWeather(result)
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()
                 mutableRouteInfo.value = "Tiempo de espera agotado · solicita la ruta de nuevo."
@@ -631,6 +638,7 @@ class TftService : Service() {
             "GPX por carreteras · %.1f km · %d min\nIndicaciones de giro activas. Si te desvías, vuelve a la ruta: no se recalcula para respetar tus puntos.".format(java.util.Locale.ROOT, imported.route.distanceMeters / 1000.0, (imported.route.durationSeconds + 59) / 60)
         else "Traza GPX · %.1f km · %d puntos\nSigue el trazado: sin indicaciones de giro ni ETA. Revisa el recorrido antes de iniciar.".format(java.util.Locale.ROOT, imported.route.distanceMeters / 1000.0, imported.route.geometry.size)
         if (!hasActiveGuidance()) showPreparedPreview()
+        checkRouteWeather(imported.route)
     }
     /** Join GPX route points, waypoints or a sparse track along roads; a detailed track is followed as is. */
     fun calculateImportedStops(imported: ImportedRoute, onReady: () -> Unit = {}) {
@@ -740,6 +748,29 @@ class TftService : Service() {
             return
         }
         mutableRouteInfo.value = "${if (preview) "Vista previa" else "Guiado iniciado"} · ${routeSummary(plan.route)}${if (plan.demo) " · simulación" else ""}"
+    }
+    /**
+     * One Open-Meteo request per prepared route, when enabled: a few grid-snapped points (~5 km),
+     * never the exact ends. Failures only hide the warning; routing and guidance never wait for it.
+     */
+    private fun checkRouteWeather(route: RouteResult) {
+        weatherJob?.cancel(); mutableRouteWeather.value = null
+        if (!getSharedPreferences("navigation_alerts", MODE_PRIVATE).getBoolean(ROUTE_WEATHER_KEY, true)) return
+        val departure = System.currentTimeMillis()
+        val samples = weatherSamples(route, departure)
+        if (samples.isEmpty()) return
+        val generation = preparedGeneration
+        mutableRouteWeather.value = "Consultando el tiempo en la ruta…"
+        weatherJob = scope.launch {
+            val summary = try {
+                val response = weatherFetcher(buildOpenMeteoUrl(samples, departure))
+                withContext(Dispatchers.Default) {
+                    routeWeatherSummary(routeWeatherAlerts(samples, parseOpenMeteoForecast(response, samples.size), departure), System.currentTimeMillis())
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { "Tiempo en la ruta: previsión no disponible." }
+            if (generation == preparedGeneration) mutableRouteWeather.value = summary
+        }
     }
     /** Rider-facing distance and time, Spain formatting: "12,4 km · 18 min" or "1 h 05 min". */
     private fun routeSummary(route: RouteResult): String {
@@ -1153,6 +1184,7 @@ class TftService : Service() {
         super.onDestroy()
     }
     companion object {
+        const val ROUTE_WEATHER_KEY = "route_weather_enabled"
         private const val ONLINE_RETRY_MS = 30_000L
         /** Fixed speed-camera alerts are on unless the rider turns them off in settings. */
         const val RADARS_DEFAULT = true
