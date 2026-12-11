@@ -436,7 +436,7 @@ fun rejoinRemainder(route: RouteResult, position: GeoPoint, fromMeters: Double, 
         durationSeconds = (route.durationSeconds * share).roundToInt(),
     )
 }
-private fun earthDistance(a: GeoPoint, b: GeoPoint): Double {
+internal fun earthDistance(a: GeoPoint, b: GeoPoint): Double {
     val lat1 = Math.toRadians(a.latitude); val lat2 = Math.toRadians(b.latitude)
     val dlat = lat2 - lat1; val dlon = Math.toRadians(wrappedLongitude(b.longitude - a.longitude))
     val square = sin(dlat / 2).pow(2) + cos(lat1) * cos(lat2) * sin(dlon / 2).pow(2)

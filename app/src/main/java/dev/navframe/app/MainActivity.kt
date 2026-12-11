@@ -67,6 +67,7 @@ open class MainActivity : Activity() {
     private lateinit var guidance: TextView
     private lateinit var progress: TextView
     private lateinit var routeInfo: TextView
+    private lateinit var weatherInfo: TextView
     private lateinit var connectionInfo: TextView
     private lateinit var permissionInfo: TextView
     private lateinit var credits: TextView
@@ -160,6 +161,7 @@ open class MainActivity : Activity() {
             override fun afterTextChanged(s: android.text.Editable?) { }
         })
         guidance = label("", 20f); progress = label("", 14f); routeInfo = label("", 14f)
+        weatherInfo = label("", 14f).apply { visibility = View.GONE }
         permissionInfo = label("", 12f)
         origin = Spinner(this).apply { adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Desde mi ubicación", "Simulación (sin GPS)")) }
         profileButton = ui.secondaryButton(profileLabel()) { chooseProfile() }
@@ -310,6 +312,11 @@ open class MainActivity : Activity() {
                 radarBanner?.visibility = if (alert == null) View.GONE else View.VISIBLE
             } }
             launch { current.connectionState.collect { connectionInfo.text = "●  Yamaha · " + when(it) { ConnectionState.CONNECTED -> "conectada"; ConnectionState.CONNECTING, ConnectionState.HANDSHAKING -> "conectando"; ConnectionState.ERROR -> "reintentar"; else -> "conectar" } } }
+            launch { current.routeWeather.collect { text ->
+                weatherInfo.text = text.orEmpty()
+                weatherInfo.visibility = if (text == null) View.GONE else View.VISIBLE
+                weatherInfo.setTextColor(if (text?.startsWith("⚠") == true) 0xFFFFD180.toInt() else routeInfo.currentTextColor)
+            } }
             launch { current.routeInfo.collect { routeInfo.text = it; startButton?.isEnabled = current.hasPreparedRoute(); routeLoading?.visibility = if (it.startsWith("Calculando")) View.VISIBLE else View.GONE; retryRouteButton?.visibility = if (it.startsWith("No se pudo") || it.startsWith("Tiempo de espera")) View.VISIBLE else View.GONE } }
             launch { current.navigationState.collect { state ->
                 phoneMap?.update(state)
@@ -490,6 +497,8 @@ open class MainActivity : Activity() {
         val box = column().apply { setPadding(dp(20), dp(16), dp(20), dp(16)) }
         box.addView(label(name ?: "Ruta GPX", 20f))
         box.addView(routeInfo)
+        (weatherInfo.parent as? android.view.ViewGroup)?.removeView(weatherInfo)
+        box.addView(weatherInfo)
         routeLoading = ProgressBar(this).apply { visibility = View.GONE }
         box.addView(routeLoading)
         retryRouteButton = button("Reintentar") {
@@ -712,6 +721,8 @@ open class MainActivity : Activity() {
         }
         routeLoading = ProgressBar(this).apply { visibility = View.GONE; contentDescription = "Calculando ruta" }; box.addView(routeLoading)
         box.addView(routeInfo)
+        (weatherInfo.parent as? android.view.ViewGroup)?.removeView(weatherInfo)
+        box.addView(weatherInfo)
         retryRouteButton = ui.secondaryButton("Reintentar cálculo") { withPermissions(Action.CALCULATE) }.apply { visibility = View.GONE }; box.addView(retryRouteButton)
         startButton = ui.primaryButton("Iniciar") { withPermissions(Action.ROUTE) }.apply { isEnabled = service?.hasPreparedRoute() == true }; box.addView(startButton, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         val dialog = AlertDialog.Builder(this).setView(ScrollView(this).apply { addView(box) }).setNegativeButton("Cerrar", null).create()
@@ -847,6 +858,9 @@ open class MainActivity : Activity() {
         val alertPreferences = getSharedPreferences("navigation_alerts", MODE_PRIVATE)
         content.addView(ui.switchRow("Avisos de radares fijos", "Datos comunitarios de OpenStreetMap, incompletos. Comprueba la normativa y respeta siempre las señales.", alertPreferences.getBoolean("radars_enabled", false)) { alertPreferences.edit().putBoolean("radars_enabled", it).apply() })
         content.addView(ui.caption("Radares: © OpenStreetMap contributors · ODbL"))
+        content.addView(ui.divider())
+        content.addView(ui.switchRow("Aviso de tiempo en la ruta", "Antes de salir avisa de lluvia, niebla, tormenta, viento o frío. Envía a Open-Meteo unos pocos puntos de la ruta redondeados a unos 5 km, sin el origen ni el destino exactos.", alertPreferences.getBoolean(TftService.ROUTE_WEATHER_KEY, true)) { alertPreferences.edit().putBoolean(TftService.ROUTE_WEATHER_KEY, it).apply() })
+        content.addView(ui.caption("Previsión: Open-Meteo.com · CC BY 4.0"))
 
         // Motorcycle display: TFT zoom and Yamaha connection.
         content.addView(ui.sectionHeader("Pantalla de la moto"))
