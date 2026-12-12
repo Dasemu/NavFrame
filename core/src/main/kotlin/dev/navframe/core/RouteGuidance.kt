@@ -256,9 +256,15 @@ private val CARRIAGEWAY_SPLIT_TYPES = setOf(9, 16, 22, 23, 24)
 enum class ManeuverDirection { LEFT, RIGHT, STRAIGHT, UTURN, ROUNDABOUT, ARRIVAL, UNKNOWN }
 
 /**
- * Direction of a roundabout exit relative to the entry heading, in degrees clockwise from straight
- * ahead (-180..180), from the route geometry: the heading into the roundabout entry versus the heading
- * leaving it where the following (exit) maneuver begins. Null when the geometry cannot tell.
+ * Where a roundabout exit sits on the ring relative to the entry, in degrees clockwise from straight
+ * ahead (-180..180): 0 is the arm opposite the entry, 90 the arm on the right. Null when the geometry
+ * cannot tell.
+ *
+ * Headings at the entry and exit points are not used: right before the ring the route runs along the
+ * entry flare, already bent towards the ring, so the approach looked turned to the right and every exit
+ * landed too far left. Instead the ring's centre is fitted to the route's points on the roundabout, and
+ * the angle is between the approach arm and the exit arm as seen from that centre. With too few points
+ * on the ring to fit, it falls back to the road headings over [ROUNDABOUT_ARM_METERS] on either side.
  */
 fun roundaboutExitAngle(route: RouteResult, maneuver: Maneuver): Float? {
     if (maneuverDirection(maneuver.type) != ManeuverDirection.ROUNDABOUT) return null
@@ -267,16 +273,74 @@ fun roundaboutExitAngle(route: RouteResult, maneuver: Maneuver): Float? {
     val exit = route.maneuvers.getOrNull(index + 1)?.beginShapeIndex ?: return null
     val points = route.geometry
     if (entry < 1 || exit <= entry || exit + 1 > points.lastIndex) return null
-    fun heading(a: GeoPoint, b: GeoPoint): Double? {
-        if (a == b) return null
-        val lon = Math.toRadians(b.longitude - a.longitude)
-        val latA = Math.toRadians(a.latitude); val latB = Math.toRadians(b.latitude)
-        return Math.toDegrees(atan2(sin(lon) * cos(latB), cos(latA) * sin(latB) - sin(latA) * cos(latB) * cos(lon)))
+    val approach = pointAlongRoute(points, entry, -1, ROUNDABOUT_ARM_METERS)
+    val departure = pointAlongRoute(points, exit, 1, ROUNDABOUT_ARM_METERS)
+    val centre = ringCentre(points.subList(entry, exit + 1))
+    val angle = if (centre != null) {
+        val inbound = initialBearing(approach, centre) ?: return null
+        val outbound = initialBearing(centre, departure) ?: return null
+        outbound - inbound
+    } else {
+        val inbound = initialBearing(approach, points[entry]) ?: return null
+        val outbound = initialBearing(points[exit], departure) ?: return null
+        outbound - inbound
     }
-    val inbound = heading(points[entry - 1], points[entry]) ?: return null
-    val outbound = heading(points[exit], points[exit + 1]) ?: return null
-    return (((outbound - inbound) % 360 + 540) % 360 - 180).toFloat()
+    return ((angle % 360 + 540) % 360 - 180).toFloat()
 }
+private const val ROUNDABOUT_ARM_METERS = 25.0
+
+/** The point [meters] along [points] from [from], backwards when [step] is -1; the end if shorter. */
+private fun pointAlongRoute(points: List<GeoPoint>, from: Int, step: Int, meters: Double): GeoPoint {
+    var travelled = 0.0
+    var at = from
+    while (at + step in points.indices) {
+        val next = at + step
+        val length = earthDistance(points[at], points[next])
+        if (travelled + length >= meters && length > 0) {
+            val t = (meters - travelled) / length
+            return GeoPoint(points[at].latitude + (points[next].latitude - points[at].latitude) * t,
+                points[at].longitude + wrappedLongitude(points[next].longitude - points[at].longitude) * t)
+        }
+        travelled += length
+        at = next
+    }
+    return points[at]
+}
+
+/**
+ * Centre of the circle through the route's points on a roundabout (least-squares fit in a local metric
+ * plane), or null when they are too few, nearly straight or do not lie on a plausible ring.
+ */
+private fun ringCentre(ring: List<GeoPoint>): GeoPoint? {
+    val distinct = ring.distinct()
+    if (distinct.size < 3) return null
+    val origin = distinct.first()
+    val metersPerDegreeLat = 111_320.0
+    val metersPerDegreeLon = metersPerDegreeLat * cos(Math.toRadians(origin.latitude))
+    val xs = distinct.map { wrappedLongitude(it.longitude - origin.longitude) * metersPerDegreeLon }
+    val ys = distinct.map { (it.latitude - origin.latitude) * metersPerDegreeLat }
+    val meanX = xs.average(); val meanY = ys.average()
+    val u = xs.map { it - meanX }; val v = ys.map { it - meanY }
+    var suu = 0.0; var svv = 0.0; var suv = 0.0; var suuu = 0.0; var svvv = 0.0; var suvv = 0.0; var svuu = 0.0
+    for (k in u.indices) {
+        val a = u[k]; val b = v[k]
+        suu += a * a; svv += b * b; suv += a * b
+        suuu += a * a * a; svvv += b * b * b; suvv += a * b * b; svuu += b * a * a
+    }
+    val det = suu * svv - suv * suv
+    if (abs(det) < 1e-6) return null
+    val cu = (0.5 * (suuu + suvv) * svv - 0.5 * (svvv + svuu) * suv) / det
+    val cv = (0.5 * (svvv + svuu) * suu - 0.5 * (suuu + suvv) * suv) / det
+    val radius = sqrt(cu * cu + cv * cv + (suu + svv) / u.size)
+    if (!radius.isFinite() || radius !in MIN_RING_RADIUS_METERS..MAX_RING_RADIUS_METERS) return null
+    val misfit = u.indices.maxOf { k -> abs(hypot(u[k] - cu, v[k] - cv) - radius) }
+    if (misfit > radius * 0.25) return null
+    return GeoPoint(origin.latitude + (cv + meanY) / metersPerDegreeLat,
+        origin.longitude + (cu + meanX) / metersPerDegreeLon)
+}
+private const val MIN_RING_RADIUS_METERS = 4.0
+private const val MAX_RING_RADIUS_METERS = 150.0
+
 /** Valhalla's stable maneuver type IDs, independent of instruction language. */
 fun maneuverDirection(type: Int?): ManeuverDirection = when (type) {
     2, 9, 10, 11, 18, 20, 23, 37 -> ManeuverDirection.RIGHT

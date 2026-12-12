@@ -413,4 +413,40 @@ class RouteGuidanceTest {
         for (k in 1..60) tracker.update(fix(lon = 0.0, time = k.toLong(), speed = 0f), k * 10_000L, k * 10_000L)
         assertTrue("factor ${pace.factor}", pace.factor < 1.0)
     }
+
+    // Real roundabouts on the La Corredoria -> Gijon route (Valhalla, motorcycle, no motorways). The last
+    // segment before the ring is the entry flare, already bent right, which used to push every exit left.
+    private fun roundaboutRoute(geometry: List<GeoPoint>, entry: Int, exit: Int, count: Int): Pair<RouteResult, Maneuver> {
+        val roundabout = Maneuver("Rotonda", 50, 26, entry, exit, 5, roundaboutExitCount = count)
+        val maneuvers = listOf(Maneuver("Sal", 40, 1, 0, entry, 5), roundabout, Maneuver("Sal de la rotonda", 40, 27, exit, geometry.lastIndex, 5),
+            Maneuver("Llegada", 0, 4, geometry.lastIndex, geometry.lastIndex))
+        return RouteResult(geometry, maneuvers, 200, 30) to roundabout
+    }
+
+    @Test fun `roundabout first exit on a small ring is drawn to the right`() {
+        val (route, roundabout) = roundaboutRoute(listOf(GeoPoint(43.444305, -5.781717), GeoPoint(43.444593, -5.781456), GeoPoint(43.444771, -5.781275),
+            GeoPoint(43.444845, -5.781181), GeoPoint(43.444869, -5.781115), GeoPoint(43.444908, -5.781064), GeoPoint(43.444986, -5.780942),
+            GeoPoint(43.445115, -5.780725), GeoPoint(43.445660, -5.779015)), 3, 5, 1)
+        assertEquals(64f, requireNotNull(roundaboutExitAngle(route, roundabout)), 15f)
+    }
+
+    @Test fun `roundabout second exit is drawn ahead, not to the left`() {
+        val (route, roundabout) = roundaboutRoute(listOf(GeoPoint(43.455396, -5.763178), GeoPoint(43.455411, -5.763285), GeoPoint(43.455478, -5.763394),
+            GeoPoint(43.455586, -5.763498), GeoPoint(43.455635, -5.763532), GeoPoint(43.455673, -5.763529), GeoPoint(43.455757, -5.763550),
+            GeoPoint(43.455832, -5.763606), GeoPoint(43.455889, -5.763693), GeoPoint(43.455923, -5.763801), GeoPoint(43.455930, -5.763918),
+            GeoPoint(43.455908, -5.764034), GeoPoint(43.455868, -5.764118), GeoPoint(43.455869, -5.764171), GeoPoint(43.455878, -5.764234),
+            GeoPoint(43.455905, -5.764315), GeoPoint(43.455934, -5.764328), GeoPoint(43.455972, -5.764336), GeoPoint(43.456021, -5.764309),
+            GeoPoint(43.456072, -5.764241), GeoPoint(43.456159, -5.764042)), 4, 12, 2)
+        assertEquals(18f, requireNotNull(roundaboutExitAngle(route, roundabout)), 15f)
+    }
+
+    @Test fun `roundabout third exit is drawn back to the left, not as a u-turn`() {
+        val (route, roundabout) = roundaboutRoute(listOf(GeoPoint(43.517894, -5.730887), GeoPoint(43.518031, -5.731204), GeoPoint(43.518064, -5.731251),
+            GeoPoint(43.518106, -5.731293), GeoPoint(43.518154, -5.731335), GeoPoint(43.518192, -5.731393), GeoPoint(43.518217, -5.731463),
+            GeoPoint(43.518229, -5.731559), GeoPoint(43.518218, -5.731655), GeoPoint(43.518185, -5.731741), GeoPoint(43.518133, -5.731807),
+            GeoPoint(43.518068, -5.731846), GeoPoint(43.517998, -5.731854), GeoPoint(43.517929, -5.731830), GeoPoint(43.517872, -5.731779),
+            GeoPoint(43.517830, -5.731706), GeoPoint(43.517806, -5.731619), GeoPoint(43.517745, -5.731463), GeoPoint(43.517696, -5.731378),
+            GeoPoint(43.517641, -5.731287), GeoPoint(43.517636, -5.731223), GeoPoint(43.517439, -5.730810)), 3, 16, 3)
+        assertEquals(-124f, requireNotNull(roundaboutExitAngle(route, roundabout)), 15f)
+    }
 }
