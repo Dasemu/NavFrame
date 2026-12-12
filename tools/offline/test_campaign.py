@@ -25,12 +25,26 @@ class CampaignTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             campaign.select(result, campaign.PREFIX + '001')
 
+    def test_aggregate_regions_are_never_built(self):
+        rows = [{'id': 'dach', 'parent': 'europe'}, {'id': 'austria', 'parent': 'europe'},
+                {'id': 'us', 'parent': 'north-america'}, {'id': 'us/texas', 'parent': 'north-america'}]
+        result = campaign.create({'regions': rows}, {'regions': []}, b'sources', b'catalog')
+        self.assertEqual(result['excludedAggregates'], ['dach', 'us'])
+        self.assertEqual(result['batches'][0]['regions'], ['austria', 'us/texas'])
+        legacy = {'schemaVersion': 1, 'campaign': 'global-2026-09', 'excludedParents': [], 'excludedPublished': [],
+                  'batches': [{'tag': campaign.PREFIX + '001', 'regions': ['alps', 'austria']},
+                              {'tag': campaign.PREFIX + '002', 'regions': ['us']}]}
+        self.assertEqual(campaign.select(legacy, campaign.PREFIX + '001'), {'region': ['austria']})
+        with self.assertRaises(ValueError):
+            campaign.select(legacy, campaign.PREFIX + '002')
+
     def test_frozen_manifest_is_bounded_disjoint_and_matches_sources(self):
         root = Path(__file__).parent
         frozen = json.loads((root / 'campaign-global-2026-09.json').read_text())
         sources = json.loads((root / 'worldwide-sources.json').read_text())
         parents = {row['parent'] for row in sources['regions']}
-        expected = {row['id'] for row in sources['regions']} - parents - set(frozen['excludedPublished'])
+        expected = ({row['id'] for row in sources['regions']} - parents - set(frozen['excludedPublished'])
+                    - campaign.AGGREGATES)
         actual = []
         for batch in frozen['batches']:
             actual.extend(campaign.select(frozen, batch['tag'])['region'])
