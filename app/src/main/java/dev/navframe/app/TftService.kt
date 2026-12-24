@@ -669,8 +669,12 @@ class TftService : Service() {
                 throw cancelled
             } catch (error: Exception) {
                 if (generation == preparedGeneration)
-                    mutableRouteInfo.value = if (error is RoutingHttpException && error.status == 429) "No se pudo calcular: servidor de rutas ocupado. Espera un minuto y pulsa Reintentar."
-                        else "No se pudo calcular la ruta por carreteras. Comprueba la conexión a Internet y pulsa Reintentar."
+                    mutableRouteInfo.value = when {
+                        error !is RoutingHttpException -> "No se pudo calcular la ruta por carreteras. Comprueba la conexión a Internet y pulsa Reintentar."
+                        error.status == 429 -> "No se pudo calcular: servidor de rutas ocupado. Espera un minuto y pulsa Reintentar."
+                        error.status in 400..499 -> "No se pudo calcular: el servidor de rutas ha rechazado la petición (HTTP ${error.status}). Revisa los puntos del GPX o el servidor de rutas."
+                        else -> "No se pudo calcular: fallo del servidor de rutas (HTTP ${error.status}). Espera un momento y pulsa Reintentar."
+                    }
             }
         }
     }
