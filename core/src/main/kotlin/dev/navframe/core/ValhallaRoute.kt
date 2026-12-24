@@ -9,8 +9,8 @@ import kotlin.math.roundToInt
 
 private const val MAX_RESPONSE_CHARS = 2 * 1024 * 1024
 private const val MAX_SHAPE_POINTS = 100_000
-/** Public Valhalla instances commonly cap a request at 20 locations. */
-const val MAX_REQUEST_LOCATIONS = 20
+/** The default public Valhalla server rejects more than 10 locations (HTTP 400, error_code 150). */
+const val MAX_REQUEST_LOCATIONS = 10
 private val routeJson = GsonBuilder().setStrictness(Strictness.STRICT).create()
 
 /** Original adapter; no Valhalla implementation code is embedded. Errors omit response contents. */
