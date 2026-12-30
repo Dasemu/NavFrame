@@ -84,6 +84,26 @@ class ImportedRouteTest {
             assertNull(service.navigationState.value.route)
         } finally { controller.destroy() }
     }
+    @Test fun rejectedRoadCalculationDoesNotBlameTheConnection() {
+        val controller = Robolectric.buildService(TftService::class.java).create()
+        val service = controller.get()
+        val stops = GpxRouteImporter.parse("""<gpx><rte><rtept lat="43.36" lon="-5.85"/><rtept lat="43.37" lon="-5.85"/></rte></gpx>""".byteInputStream())
+        fun messageFor(failure: Exception): String {
+            service.routingEngineFactory = {
+                object : RoutingEngine by RoadEngine() {
+                    override suspend fun calculateRouteThrough(stops: List<GeoPoint>, options: RouteOptions): RouteResult = throw failure
+                }
+            }
+            service.calculateImportedStops(stops); tick()
+            return service.routeInfo.value
+        }
+        try {
+            assertTrue(messageFor(RoutingHttpException(400, 0)).contains("ha rechazado la petición (HTTP 400)"))
+            assertTrue(messageFor(RoutingHttpException(503, 0)).contains("fallo del servidor de rutas (HTTP 503)"))
+            assertTrue(messageFor(RoutingHttpException(429, 0)).contains("ocupado"))
+            assertTrue(messageFor(java.io.IOException("offline")).contains("conexión a Internet"))
+        } finally { controller.destroy() }
+    }
     @Test fun filePickerUsesSafAndCancelKeepsThePreparedRoute() {
         val activityController = Robolectric.buildActivity(PhoneWithoutGpu::class.java).create()
         val serviceController = Robolectric.buildService(TftService::class.java).create()
