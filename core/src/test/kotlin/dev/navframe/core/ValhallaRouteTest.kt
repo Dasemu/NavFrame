@@ -184,6 +184,12 @@ class ValhallaRouteTest {
         assertEquals(43.32, locations[2].asJsonObject["lat"].asDouble, 1e-9)
         try { buildValhallaRequest(List(MAX_REQUEST_LOCATIONS + 1) { stops[0] }); fail("Expected location limit") } catch (_: ValhallaRouteException) { }
     }
+    @Test fun `requests carry at most the 10 locations of the default server`() {
+        val stops = (0..10).map { GeoPoint(43.3 + it * 0.01, -5.8) }
+        assertEquals(10, MAX_REQUEST_LOCATIONS)
+        assertEquals(10, JsonParser.parseString(buildValhallaRequest(stops.take(10))).asJsonObject.getAsJsonArray("locations").size())
+        rejects { buildValhallaRequest(stops) }
+    }
     @Test fun `merged legs rebase maneuvers and drop intermediate arrivals`() {
         val a = GeoPoint(43.0, -5.0); val b = GeoPoint(43.01, -5.0); val c = GeoPoint(43.02, -5.0); val d = GeoPoint(43.03, -5.0)
         fun part(from: GeoPoint, mid: GeoPoint, to: GeoPoint, unpaved: Boolean?) = RouteResult(listOf(from, mid, to), listOf(

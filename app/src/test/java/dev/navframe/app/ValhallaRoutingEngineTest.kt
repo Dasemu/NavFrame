@@ -11,7 +11,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
 class ValhallaRoutingEngineTest {
-    private class Connection(private val status: Int, val blockRead: Boolean = false) : HttpURLConnection(URL("https://example.test/route")) {
+    private class Connection(private val status: Int, val blockRead: Boolean = false, private val response: String = "") : HttpURLConnection(URL("https://example.test/route")) {
         val body = ByteArrayOutputStream()
         val reading = CountDownLatch(1)
         val closed = CountDownLatch(1)
@@ -21,7 +21,7 @@ class ValhallaRoutingEngineTest {
         override fun disconnect() { disconnects++; closed.countDown() }
         override fun getResponseCode() = status
         override fun getOutputStream(): OutputStream = body
-        override fun getInputStream(): InputStream = object : InputStream() {
+        override fun getInputStream(): InputStream = if (response.isNotEmpty()) response.byteInputStream() else object : InputStream() {
             override fun read(): Int {
                 reading.countDown()
                 if (blockRead) closed.await(5, TimeUnit.SECONDS)
@@ -48,6 +48,18 @@ class ValhallaRoutingEngineTest {
         catch (_: IOException) { }
         assertTrue(http.body.toString("UTF-8").contains("en-US"))
         assertFalse(http.body.toString("UTF-8").contains("es-ES"))
+    }
+    /** Ten map stops plus origin and destination are twelve points: more than one request may carry. */
+    @Test fun longStopListsAreSplitIntoRequestsSharingTheirBoundary() = runBlocking {
+        val response = """{"trip":{"status":0,"units":"kilometers","summary":{"length":1.0,"time":60},"legs":[{"shape":"??AA","maneuvers":[{"instruction":"Siga","length":1.0,"time":60,"type":8,"begin_shape_index":0,"end_shape_index":1}]}]}}"""
+        val sent = mutableListOf<Connection>()
+        val engine = ValhallaRoutingEngine("https://example.test/route", "app-test") { Connection(200, response = response).also(sent::add) }
+        val stops = (0..11).map { GeoPoint(43.3 + it * 0.01, -5.8) }
+        val route = engine.calculateRouteThrough(stops, RouteOptions())
+        val latitudes = sent.map { connection -> Regex("\"lat\":([0-9.]+)").findAll(connection.body.toString("UTF-8")).map { it.groupValues[1].toDouble() }.toList() }
+        assertEquals(listOf(stops.subList(0, 10), stops.subList(9, 12)).map { chunk -> chunk.map { it.latitude } }, latitudes)
+        assertEquals(stops.last(), route.destination)
+        assertEquals(2_000, route.distanceMeters)
     }
     @Test fun cancellingRequestClosesConnectionAndStopsBlockingRead() = runBlocking {
         val http = Connection(200, true)
